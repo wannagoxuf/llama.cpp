@@ -82,5 +82,6 @@ std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_
 std::unique_ptr<common_chat_dialect> common_chat_dialect_olala(const common_chat_template & tmpl);
 
 std::unique_ptr<common_chat_dialect> common_chat_dialect_qwen3_coder(const common_chat_template & tmpl);
+common_chat_params common_chat_params_init_muse(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
 
 std::unique_ptr<common_chat_dialect> common_chat_dialect_translate_gemma(const common_chat_template & tmpl);
