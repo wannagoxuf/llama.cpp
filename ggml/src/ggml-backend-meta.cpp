@@ -2313,6 +2313,29 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+// [GLIMMER_TP2_TIMEPROBE] env 门控计时探针：meta graph_compute 的 needs_rebuild 分支耗时
+static struct tp2_meta_probe {
+    bool enabled = false;
+    unsigned long rebuilds = 0, computes = 0;
+    double rebuild_us = 0.0, compute_us = 0.0;
+    double max_rebuild_us = 0.0;
+    tp2_meta_probe() { enabled = getenv("GLIMMER_TP2_TIMEPROBE") != nullptr; }
+} g_tp2_meta_probe;
+static int64_t tp2_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+__attribute__((destructor)) static void tp2_meta_probe_dump(void) {
+    if (!g_tp2_meta_probe.enabled) return;
+    fprintf(stderr, "[tp-probe] meta graph_compute: rebuilds=%lu total=%.1f ms mean=%.2f ms max=%.2f ms | computes=%lu host_total=%.1f ms\n",
+        g_tp2_meta_probe.rebuilds, g_tp2_meta_probe.rebuild_us/1e3,
+        g_tp2_meta_probe.rebuilds ? g_tp2_meta_probe.rebuild_us/g_tp2_meta_probe.rebuilds : 0.0,
+        g_tp2_meta_probe.max_rebuild_us/1e3,
+        g_tp2_meta_probe.computes, g_tp2_meta_probe.compute_us/1e3);
+    fflush(stderr);
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
@@ -2320,6 +2343,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+    const bool tp_on = g_tp2_meta_probe.enabled;
+    const int64_t tp_t0 = tp_on ? tp2_now_us() : 0;
 
     bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
@@ -2642,6 +2667,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
+        }
+    }
+
+    if (tp_on) {
+        const double dt = (double) (tp2_now_us() - tp_t0);
+        if (needs_rebuild) {
+            g_tp2_meta_probe.rebuilds++;
+            g_tp2_meta_probe.rebuild_us += dt;
+            if (dt > g_tp2_meta_probe.max_rebuild_us) g_tp2_meta_probe.max_rebuild_us = dt;
+        } else {
+            g_tp2_meta_probe.computes++;
+            g_tp2_meta_probe.compute_us += dt;
         }
     }
 

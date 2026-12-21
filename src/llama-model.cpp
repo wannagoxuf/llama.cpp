@@ -444,7 +444,34 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
+// [GLIMMER_TP2_TIMEPROBE] env 门控计时探针：统计 split_state 计算（含 std::regex 匹配）的次数与耗时
+static struct tp_probe_state {
+    bool enabled = false;
+    unsigned long calls = 0;
+    double total_us = 0.0;
+    double max_us = 0.0;
+    tp_probe_state() { enabled = getenv("GLIMMER_TP2_TIMEPROBE") != nullptr; }
+} g_tp_probe;
+static void tp_probe_add(double us) {
+    g_tp_probe.calls++;
+    g_tp_probe.total_us += us;
+    if (us > g_tp_probe.max_us) g_tp_probe.max_us = us;
+}
+__attribute__((destructor)) static void tp_probe_dump(void) {
+    if (!g_tp_probe.enabled || g_tp_probe.calls == 0) return;
+    fprintf(stderr, "[tp-probe] split_state calls=%lu total=%.1f ms mean=%.2f us max=%.2f ms\n",
+        g_tp_probe.calls, g_tp_probe.total_us/1e3, g_tp_probe.total_us/g_tp_probe.calls, g_tp_probe.max_us/1e3);
+    fflush(stderr);
+}
+static int64_t tp_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
+    const bool tp_on = g_tp_probe.enabled;
+    const int64_t tp_t0 = tp_on ? tp_now_us() : 0;
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
@@ -1079,6 +1106,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     ggml_backend_meta_split_state split_state;
     memset(&split_state, 0, sizeof(split_state));
     tensor_config tc = get_tensor_config();
+    if (tp_on) tp_probe_add((double) (tp_now_us() - tp_t0));
     split_state.axis = tc.axis;
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);

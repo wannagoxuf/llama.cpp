@@ -2154,12 +2154,27 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// [GLIMMER_TP2_TIMEPROBE] can_reuse 三条件失败原因计数（文件级）
+static struct tp_reuse_probe {
+    bool enabled = false;
+    unsigned long total = 0, c_active = 0, c_params = 0, c_sched = 0;
+    tp_reuse_probe() { enabled = getenv("GLIMMER_TP2_TIMEPROBE") != nullptr; }
+} g_tp_reuse;
+__attribute__((destructor)) static void tp_reuse_dump(void) {
+    if (!g_tp_reuse.enabled || g_tp_reuse.total == 0) return;
+    fprintf(stderr, "[tp-probe] can_reuse: total=%lu pass_active=%lu pass_params=%lu pass_sched=%lu\n",
+        g_tp_reuse.total, g_tp_reuse.c_active, g_tp_reuse.c_params, g_tp_reuse.c_sched);
+    fflush(stderr);
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+
+    if (g_tp_reuse.enabled) g_tp_reuse.total++;
 
     const char * lph = ggml_lprof_get_phase();
     ggml_lprof_scope lp_reuse(lph, "2_reuse_check");
@@ -2171,6 +2186,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+    const bool tp_c_active = (gf_res_prev_active == res);
+    const bool tp_c_params = tp_c_active && res->can_reuse(gparams);
+    const bool tp_c_sched  = tp_c_params && ggml_backend_sched_can_reuse(sched.get());
+    if (g_tp_reuse.enabled) {
+        if (tp_c_active) g_tp_reuse.c_active++;
+        if (tp_c_params) g_tp_reuse.c_params++;
+        if (tp_c_sched)  g_tp_reuse.c_sched++;
+    }
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
