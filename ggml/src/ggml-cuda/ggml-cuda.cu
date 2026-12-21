@@ -2985,8 +2985,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
+    // [GLIMMER_TP2_HOSTGAP] 大 batch 禁用 CUDA graph：TP2 meta 子图循环里，prefill ubatch 的每个子图
+    // 都要 capture + instantiate（纯主机开销，~222us/子图），而直接执行路径的 cudaLaunchKernel 是异步
+    // 入队、主机可跑到 GPU 前面。decode 树批（n_tokens 小）的 graph 是生效的（cudaGraphLaunch 为主），
+    // 用 GGML_CUDA_GRAPHS_MAX_TOKENS 设阈值：n_tokens 超过阈值的调用跳过 graph 逻辑（直接执行）。
+    // 默认未设 = 行为与上游一致。
+    static const int64_t graphs_max_tokens = [] {
+        const char * e = getenv("GGML_CUDA_GRAPHS_MAX_TOKENS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) -1;
+    }();
+
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && (graphs_max_tokens < 0 || ggml_nrows(cgraph->nodes[0]) <= graphs_max_tokens)) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
