@@ -1873,6 +1873,8 @@ bool llama_context::supports_embd_row() const {
 
     // backends also includes devices added only for ctx_other. Using one of those can copy the entire target buffer before GET_ROWS.
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
+    // Decide by the model device list (devices added only for ctx_other do not count) and fall back to the
+    // CPU backend when none supports the buffer, so the draft does not copy the whole layer_inp_dev every step.
     for (const auto & dev : model.devices) {
         if (ggml_backend_dev_supports_buft(dev.dev, buft)) {
             return true;
