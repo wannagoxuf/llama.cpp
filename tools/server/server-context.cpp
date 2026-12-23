@@ -1559,9 +1559,16 @@ private:
                 SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
             }
 
+            // [glimmer-mm-cache-reuse] keep n_cache_reuse when the gate is on (multimodal cache reuse is supported
+            // by the image-safe match in the cache reuse loop); otherwise keep the old multimodal hard disable.
             if (params_base.n_cache_reuse) {
-                params_base.n_cache_reuse = 0;
-                SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
+                static const bool mm_cache_reuse_init =
+                    std::getenv("GLIMMER_MM_CACHE_REUSE") != nullptr &&
+                    std::atoi(std::getenv("GLIMMER_MM_CACHE_REUSE")) != 0;
+                if (!mm_cache_reuse_init) {
+                    params_base.n_cache_reuse = 0;
+                    SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
+                }
             }
         }
 
@@ -4592,10 +4599,23 @@ private:
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
+                                // [glimmer-mm-cache-reuse] GLIMMER_MM_CACHE_REUSE=1 enables KV cache reuse for
+                                // multimodal prompts. The cached prefix is matched per token; image/audio chunks are
+                                // compared by their content hash (mtmd_input_chunk_get_id), so two different images
+                                // never match and the reuse stops before the first differing chunk. The decision to
+                                // reuse a chunk depends on the current request, not on the slot: a text-only request
+                                // reuses the text prefix of a previously cached multimodal prompt.
+                                static const bool mm_cache_reuse =
+                                    std::getenv("GLIMMER_MM_CACHE_REUSE") != nullptr &&
+                                    std::atoi(std::getenv("GLIMMER_MM_CACHE_REUSE")) != 0;
+
                                 // a shared cell cannot be shifted, it would move for the other slot too
+                                // [glimmer-mm-cache-reuse] with the gate on, multimodal is allowed: the match below is
+                                // image-safe (chunk hash), so a multimodal prompt can reuse its text prefix and, for
+                                // the same image, its image chunk as well. Without the gate the old hard disable stays.
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
-                                    !slot.prompt.tokens.has_mtmd &&
+                                    (mm_cache_reuse || !slot.prompt.tokens.has_mtmd) &&
                                     !slot.shares_cells;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
@@ -4605,29 +4625,68 @@ private:
 
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
                                 if (can_cache_reuse && n_cache_reuse > 0) {
-                                    GGML_ASSERT(!slot.prompt.tokens.has_mtmd);
-
                                     size_t head_c = n_past; // cache
                                     size_t head_p = n_past; // current prompt
 
-                                    if (mctx) {
-                                        // we should never reach this
-                                        GGML_ABORT("not supported by multimodal");
-                                    }
+                                    // [glimmer-mm-cache-reuse] image-safe token match at one position:
+                                    // plain tokens compare directly; an image/audio placeholder (LLAMA_TOKEN_NULL)
+                                    // matches only when both sides hold a chunk with the same content hash and the
+                                    // same token count, and then the whole chunk counts as matched (n_skip tokens).
+                                    auto match_at = [&](const server_tokens & a, size_t ia,
+                                                        const server_tokens & b, size_t ib, size_t & n_skip) -> bool {
+                                        const llama_token ta = a[ia];
+                                        const llama_token tb = b[ib];
+                                        if (ta == LLAMA_TOKEN_NULL && tb == LLAMA_TOKEN_NULL) {
+                                            const auto & ca = a.find_chunk(ia);
+                                            const auto & cb = b.find_chunk(ib);
+                                            if (!ca || !cb) {
+                                                n_skip = 1;
+                                                return false;
+                                            }
+                                            const std::string ida = mtmd_input_chunk_get_id(ca.get());
+                                            const std::string idb = mtmd_input_chunk_get_id(cb.get());
+                                            const size_t na = mtmd_input_chunk_get_n_tokens(ca.get());
+                                            const size_t nb = mtmd_input_chunk_get_n_tokens(cb.get());
+                                            if (ida != idb || na != nb) {
+                                                n_skip = 1;
+                                                return false;
+                                            }
+                                            n_skip = na; // the whole chunk matched
+                                            return true;
+                                        }
+                                        n_skip = 1;
+                                        return ta == tb;
+                                    };
 
                                     SLT_DBG(slot, "trying to reuse chunks with size > %d, n_past = %d\n", n_cache_reuse, n_past);
 
                                     while (head_c < slot.prompt.tokens.size() &&
                                            head_p < input_tokens.size()) {
 
-                                        size_t n_match = 0;
+                                        size_t n_match    = 0;
+                                        bool   has_media  = false; // [glimmer-mm-cache-reuse] a media chunk in this match
                                         while (head_c + n_match < slot.prompt.tokens.size() &&
-                                               head_p + n_match < input_tokens.size()       &&
-                                               slot.prompt.tokens[head_c + n_match] == input_tokens[head_p + n_match]) {
-                                            n_match++;
+                                               head_p + n_match < input_tokens.size()) {
+                                            size_t n_skip = 0;
+                                            const bool m = match_at(slot.prompt.tokens, head_c + n_match,
+                                                                    input_tokens,     head_p + n_match, n_skip);
+                                            if (!m) {
+                                                break;
+                                            }
+                                            if (n_skip > 1) {
+                                                has_media = true; // a whole media chunk matched
+                                            }
+                                            n_match += n_skip;
                                         }
 
-                                        if (n_match >= (size_t) n_cache_reuse) {
+                                        // [glimmer-mm-cache-reuse] a match that spans a media chunk is not reused:
+                                        // shifting it would need the KV of the image and the media map of the slot to
+                                        // be moved to the new position, which the loop below does not do. Such a match
+                                        // is left to be reprocessed. Image reuse for the same image is handled by the
+                                        // prefix above (n_past already covers it when the hashes match).
+                                        const bool reusable = !has_media && n_match >= (size_t) n_cache_reuse;
+
+                                        if (reusable) {
                                             SLT_TRC(slot, "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", n_match, head_c, head_c + n_match, head_p, head_p + n_match);
                                             //for (size_t i = head_p; i < head_p + n_match; i++) {
                                             //    SLT_DBG(slot, "cache token %3zu: %6d '%s'\n", i, prompt_tokens[i], common_token_to_piece(ctx_tgt, prompt_tokens[i]).c_str());

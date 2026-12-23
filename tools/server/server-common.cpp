@@ -795,7 +795,12 @@ llama_tokens server_tokens::get_text_tokens() const {
 }
 
 void server_tokens::set_token(llama_pos pos, llama_token id) {
-    GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
+    // [glimmer-mm-cache-reuse] with the gate on, the cache reuse loop shifts text-only chunks for multimodal slots
+    // (a match that spans a media chunk is skipped), so a text write here is safe; without the gate the old guard holds.
+    static const bool mm_cache_reuse_set =
+        std::getenv("GLIMMER_MM_CACHE_REUSE") != nullptr &&
+        std::atoi(std::getenv("GLIMMER_MM_CACHE_REUSE")) != 0;
+    GGML_ASSERT(!has_mtmd || mm_cache_reuse_set); // only allow this if mtmd is disabled or the gate is on
     tokens[pos] = id;
 }
 

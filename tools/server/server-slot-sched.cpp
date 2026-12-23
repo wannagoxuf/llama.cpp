@@ -982,6 +982,55 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // [glimmer-slot-sticky] GLIMMER_SLOT_STICKY=1: bind a request to the slot with the largest KV reuse
+    // (the longest common prefix with its prompt), even when that slot is busy. A busy target slot is returned
+    // untouched so the caller defers the task and retries later; the KV of a slot cannot be shared across slots
+    // (the unified KV pool is split per slot, cross-slot sharing needs shares_cells which is incompatible with
+    // cache reuse), so moving to another slot would discard the cached prefix and recompute the whole prompt.
+    // A slot that is released or disconnected changes state and requeues the deferred tasks (pop_deferred_tasks),
+    // so a waiter is woken when the owner lets go or goes away - no timeout, no deadlock. Requests with a low
+    // prefix overlap fall through to the normal idle/LRU selection below and still run concurrently.
+    static const bool slot_sticky =
+        std::getenv("GLIMMER_SLOT_STICKY") != nullptr &&
+        std::atoi(std::getenv("GLIMMER_SLOT_STICKY")) != 0;
+    if (slot_sticky && task.id_slot == -1) {
+        const server_slot_info * sticky_best = nullptr;
+        size_t lcp_best = 0;
+        for (const auto & slot : slots) {
+            if (slot.prompt == nullptr || slot.prompt->tokens.empty()) {
+                continue;
+            }
+            if (lora_should_clear_cache(slot.prompt->lora, lora)) {
+                continue;
+            }
+            const size_t lcp = slot.prompt->tokens.get_common_prefix(task.tokens);
+            if (lcp > lcp_best) {
+                lcp_best = lcp;
+                sticky_best = &slot;
+            }
+        }
+        // require a meaningful overlap so unrelated requests still spread across slots
+        const float f_sim_sticky = task.tokens.empty() ? 0.0f : float(lcp_best) / task.tokens.size();
+        if (sticky_best != nullptr && f_sim_sticky > slot_prompt_similarity && f_sim_sticky > 0.0f) {
+            if (sticky_best->is_processing) {
+                // target slot is busy: defer and keep waiting for this exact slot (do not switch and recompute)
+                static int64_t t_last_sticky2 = 0;
+                const int64_t t_now = ggml_time_us();
+                if (t_now - t_last_sticky2 > 5 * 1000 * 1000) {
+                    t_last_sticky2 = t_now;
+                    SRV_INF("slot-sticky: task %d waits for busy slot %d (lcp %zu, sim %.3f) instead of recomputing\n",
+                            task.id, sticky_best->id, lcp_best, f_sim_sticky);
+                }
+                return { sticky_best->id, false };
+            }
+            SLT_INF(*sticky_best, "selected slot by sticky reuse, lcp %zu sim %.3f\n", lcp_best, f_sim_sticky);
+            // update_cache=true: save the slot's current prompt to the cache before the new task loads, so the
+            // previous request's prefix stays reusable (a sticky slot otherwise keeps its prompt unsaved and the
+            // next same-prefix request recomputes from scratch).
+            return { sticky_best->id, true };
+        }
+    }
+
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
