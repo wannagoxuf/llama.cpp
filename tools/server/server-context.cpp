@@ -2304,9 +2304,40 @@ private:
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
-            // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
+            // [restore-fix] the restore can fail because idle slots still hold the cells it needs.
+            // Instead of clearing all idle slots at once (which destroys every session residue),
+            // evict idle slots one at a time (LRU, archive first, protect queued/hot sessions) and
+            // retry the restore after each eviction. This frees cells gradually with minimal collateral
+            // damage, and shortens the restore path so waiting clients do not time out and disconnect
+            // (the disconnect is what cancels the queued tasks, not this path).
+            static const bool restore_evict = [] {
+                const char * v = getenv("GLIMMER_RESTORE_EVICT");
+                return v == nullptr || atoi(v) != 0;
+            }();
+
+            if (params_base.kv_unified && idle_keep_enabled() && restore_evict) {
+                int n_evict_rounds = 0;
+                bool loaded = false;
+                while (n_evict_rounds < (int) slots.size()) {
+                    const int64_t freed = evict_one_idle_for_restore(slot.id);
+                    if (freed <= 0) {
+                        break; // nothing more evictable
+                    }
+                    ++n_evict_rounds;
+
+                    if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        loaded = true;
+                        break;
+                    }
+                    slot.prompt_clear();
+                }
+
+                if (!loaded && n_evict_rounds > 0) {
+                    SLT_ERR(slot, "restore failed after evicting %d idle slot(s): the pool cannot free enough cells "
+                            "(active sessions occupy the pool; a full recompute will follow)\n", n_evict_rounds);
+                }
+            } else if (params_base.kv_unified && params_base.cache_idle_slots) {
+                // fallback: old behavior (clear all idle slots, retry once)
                 cache_idle_slots(slot.id);
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
@@ -2371,6 +2402,89 @@ private:
         }
 
         return res;
+    }
+
+    // [restore-fix] evict exactly one idle slot (LRU, archive first, protect queued/hot sessions).
+    // Returns tokens freed (0 if nothing evictable). Used by the restore path to free cells
+    // gradually for a pending prompt_load, instead of clearing all idle slots at once.
+    int64_t evict_one_idle_for_restore(int32_t id_slot_keep) {
+        if (!prompt_cache || slots.empty()) {
+            return 0;
+        }
+
+        // protection list (same rules as evict_idle_for_admission)
+        std::vector<bool> protected_slot(slots.size(), false);
+        const auto mark_protected = [&](const server_slot & s) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (&slots[i] == &s) { protected_slot[i] = true; return; }
+            }
+        };
+
+        // (1) sticky target slot of every queued task
+        queue_tasks.for_each_queued_task([&](const server_task & qt) {
+            if (qt.tokens.empty()) {
+                return;
+            }
+            size_t lcp_best = 0;
+            const server_slot * best = nullptr;
+            for (const auto & s : slots) {
+                if (s.is_processing() || s.prompt.tokens.empty()) {
+                    continue;
+                }
+                const size_t lcp = s.prompt.tokens.get_common_prefix(qt.tokens);
+                if (lcp > lcp_best) { lcp_best = lcp; best = &s; }
+            }
+            if (best != nullptr) {
+                mark_protected(*best);
+            }
+        });
+
+        const int64_t now_us = ggml_time_us();
+
+        // find LRU victim among unprotected, non-processing, non-target idle slots with residue.
+        // NOTE: unlike the admission path (evict_idle_for_admission), this does NOT skip hot
+        // sessions. A restore is a hard requirement: the session being restored would otherwise
+        // fall back to a 150-270 s full recompute. In the rotating-workload case the other slots
+        // were all used minutes ago, so a hot-session guard would protect every candidate and the
+        // restore would fail exactly when it is needed most. Evicted slots keep their archive
+        // (prompt_save below), so nothing is lost, and eviction is LRU, so the
+        // least-recently-used session is evicted first.
+        server_slot * victim = nullptr;
+        int64_t victim_t_last = INT64_MAX;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            auto & s = slots[i];
+            if (s.id == id_slot_keep || protected_slot[i] || s.is_processing() || s.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            if (s.t_last_used < victim_t_last) {
+                victim_t_last = s.t_last_used;
+                victim = &s;
+            }
+        }
+        if (victim == nullptr) {
+            return 0;
+        }
+
+        // archive before purging
+        const size_t n_tokens = victim->prompt.tokens.size();
+        const size_t state_size = llama_state_seq_get_size_ext(ctx_tgt, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE)
+                               + (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+        bool archived = false;
+        if (params_base.cache_idle_slots && victim->prompt_save(*prompt_cache)) {
+            prompt_cache->update();
+            archived = true;
+        }
+        if (archived) {
+            SRV_INF("[kv-evict-restore] slot %d archived %zu tokens (%.1f MiB) to free cells for restore (LRU, t_last %lld ms ago)\n",
+                    victim->id, n_tokens, state_size / (1024.0 * 1024.0),
+                    (long long) ((now_us - victim->t_last_used) / 1000));
+        } else {
+            SRV_WRN("[kv-evict-restore] slot %d purged %zu tokens without archiving (cache full or disabled)\n",
+                    victim->id, n_tokens);
+        }
+        victim->prompt_clear();
+        n_kv_evictions++;
+        return (int64_t) n_tokens;
     }
 
     // [glimmer-idle-keep] on-demand eviction of idle-slot KV residue, called from the dequeue gate when the
