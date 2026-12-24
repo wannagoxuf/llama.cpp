@@ -1162,6 +1162,42 @@ public:
     server_queue    queue_tasks;
     server_response queue_results;
 
+    // [glimmer-cold-exclusive] env-gated (default off): a "cold large" request (cache hit ratio below
+    // GLIMMER_COLD_HIT_RATIO and n_new tokens at least GLIMMER_COLD_NEW_TOKENS) waits until every slot
+    // drains, then runs with its prefill exclusive: while it is mid-prefill no other task is started, so
+    // the large prefill is not starved by concurrent decodes. Tasks after it in the queue are held back;
+    // tasks before it keep running so the slots drain naturally. With the env off nothing changes.
+    // The env is read through inline accessors (getenv is cheap and this is not a hot path), which keeps
+    // the values out of the class's constexpr-initialization rules.
+    static bool cold_exclusive_enabled() {
+        const char * v = std::getenv("GLIMMER_COLD_EXCLUSIVE");
+        return v && std::atoi(v) != 0;
+    }
+    static int32_t cold_new_tokens() {
+        const char * v = std::getenv("GLIMMER_COLD_NEW_TOKENS");
+        return (int32_t) std::strtol(v ? v : "100000", nullptr, 10);
+    }
+    static double cold_hit_ratio() {
+        const char * v = std::getenv("GLIMMER_COLD_HIT_RATIO");
+        return v ? std::atof(v) : 0.10;
+    }
+    int32_t cold_pending_task_id = -1;   // a cold-large task is queued, waiting for the slots to drain
+    int32_t cold_exclusive_slot_id = -1; // the slot running the cold-large task in exclusive mode
+    int32_t cold_exclusive_task_id = -1; // the task id of the cold-large task being run exclusively
+    int64_t cold_wait_start_ms = 0;      // when the cold-large task started waiting (for the log line)
+
+    // [glimmer-kv-reserve] env-gated book-keeping reservation (default off). When GLIMMER_KV_RESERVE > 0
+    // (tokens), admitting a new prompt also reserves decode headroom so a running request is never forced
+    // into a preempt/recompute because the pool filled up while it was generating. The reservation is
+    // purely a book-keeping admission formula: the KV cells stay compactly filled (find_slot is unchanged),
+    // because the unified cache already reads each sequence's own cells only (kv rows / tree mask), so a
+    // physical hole would bring no benefit. With the env off nothing changes.
+    static int32_t kv_reserve_tokens() {
+        const char * v = std::getenv("GLIMMER_KV_RESERVE");
+        return (int32_t) std::strtol(v ? v : "0", nullptr, 10);
+    }
+    int64_t n_kv_budget_waits = 0; // how many admissions were held back by the kv-reserve budget gate
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
@@ -3301,6 +3337,59 @@ private:
         return n_read;
     }
 
+    // [glimmer-cold-exclusive] true when the task is a "cold large" request: it has to (re)compute at
+    // least cold_new_tokens tokens (n_new = n_prompt - longest common prefix with any slot's cached prompt,
+    // including idle slots) and its cache hit ratio is below cold_hit_ratio. Evaluated once per task at
+    // dequeue; a cold-large waiter is re-evaluated on each retry (an in-flight same prefix can warm it up),
+    // a task already classified as not cold is launched or deferred once and never reclassified.
+    bool is_cold_large_task(const server_task & task) {
+        const int32_t n_prompt = (int32_t) task.tokens.size();
+        const int32_t n_new_min = cold_new_tokens();
+        if (n_prompt < n_new_min) {
+            return false; // even a total miss cannot reach the threshold
+        }
+        // longest common prefix over every slot's cached prompt (busy and idle slots alike)
+        size_t lcp = 0;
+        for (const auto & slot : slots) {
+            if (slot.prompt.tokens.empty()) {
+                continue;
+            }
+            lcp = std::max(lcp, slot.prompt.tokens.get_common_prefix(task.tokens));
+        }
+        const int64_t n_new = (int64_t) n_prompt - (int64_t) lcp;
+        const double hit = n_prompt > 0 ? (double) lcp / (double) n_prompt : 0.0;
+        return n_new >= n_new_min && hit < cold_hit_ratio();
+    }
+
+    // [glimmer-cold-exclusive] true while a cold-large task owns the exclusive slot and is still mid-prefill.
+    // The exclusive mode ends as soon as the slot leaves the prompt-processing states (prefill done, entered
+    // generation) or is released (finished / error / cancel). Called on every task dequeue.
+    bool cold_exclusive_in_flight() {
+        if (!cold_exclusive_enabled() || cold_exclusive_slot_id < 0) {
+            return false;
+        }
+        server_slot * slot = get_slot_by_id(cold_exclusive_slot_id);
+        if (slot == nullptr || !slot->task || slot->task->id != cold_exclusive_task_id) {
+            // the slot was reused or the task is gone: the exclusive run is over
+            cold_exclusive_slot_id = -1;
+            cold_exclusive_task_id = -1;
+            return false;
+        }
+        switch (slot->state) {
+            case SLOT_STATE_STARTED:
+            case SLOT_STATE_WAIT_OTHER:
+            case SLOT_STATE_PROCESSING_PROMPT:
+                return true; // still prefilling: keep the exclusive mode
+            default:
+                // prefill done (GENERATING / DONE_PROMPT) or released (IDLE / PREEMPTED): exclusive mode ends
+                SRV_INF("[cold-exclusive] exclusive run over: slot %d task %d state %d\n",
+                        cold_exclusive_slot_id, cold_exclusive_task_id, (int) slot->state);
+                cold_exclusive_slot_id = -1;
+                cold_exclusive_task_id = -1;
+                return false;
+        }
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3333,6 +3422,51 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    // [glimmer-cold-exclusive] scheduling gate (default off). Tasks are handed to this
+                    // callback one at a time in queue order, so the queue is not scanned here; the gate
+                    // reproduces "the cold-large task and everything after it wait, everything before it
+                    // keeps running" with a pending marker plus the task id order.
+                    if (cold_exclusive_enabled()) {
+                        // 1. an exclusive run in progress: hold every other task until it ends
+                        if (cold_exclusive_in_flight()) {
+                            SRV_DBG("[cold-exclusive] slot %d task %d mid-prefill, defer task %d\n",
+                                    cold_exclusive_slot_id, cold_exclusive_task_id, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                        // 2. this task is cold large
+                        if (is_cold_large_task(task)) {
+                            bool any_busy = false;
+                            for (const auto & slot : slots) {
+                                if (slot.is_processing()) { any_busy = true; break; }
+                            }
+                            if (any_busy) {
+                                // wait for the running requests to drain; tasks after this one are held back too
+                                if (cold_pending_task_id < 0) {
+                                    cold_pending_task_id = id_task;
+                                    cold_wait_start_ms = ggml_time_ms();
+                                    SRV_INF("[cold-exclusive] cold-large task %d waits: n_prompt %d, %zu slot(s) busy, drain first\n",
+                                            id_task, (int) task.tokens.size(),
+                                            (size_t) std::count_if(slots.begin(), slots.end(),
+                                                [](const server_slot & s) { return s.is_processing(); }));
+                                }
+                                queue_tasks.defer(std::move(task));
+                                break;
+                            }
+                            // all slots idle: start it and enter exclusive mode
+                            // (falls through to the normal select/launch below, the exclusive slot is
+                            //  recorded right after a successful launch)
+                        }
+                        // 3. not cold large, but a cold-large task is still waiting: hold tasks that come
+                        //    after it in the queue (higher id) so it is not starved; earlier ones proceed
+                        else if (cold_pending_task_id >= 0 && id_task > cold_pending_task_id) {
+                            SRV_DBG("[cold-exclusive] cold-large task %d still waiting, defer task %d\n",
+                                    cold_pending_task_id, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
@@ -3383,6 +3517,16 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
+                    }
+
+                    // [glimmer-cold-exclusive] if the launched task was the pending cold-large one and all
+                    // slots were idle, it now runs exclusively; drop the pending marker and record the run.
+                    if (cold_exclusive_enabled() && cold_pending_task_id == id_task) {
+                        cold_pending_task_id = -1;
+                        cold_exclusive_slot_id = slot->id;
+                        cold_exclusive_task_id = id_task;
+                        SRV_INF("[cold-exclusive] cold-large task %d started exclusively on slot %d after waiting %lld ms\n",
+                                id_task, slot->id, (long long) (ggml_time_ms() - cold_wait_start_ms));
                     }
 
                     if (donor.id_slot != -1) {
@@ -4486,6 +4630,54 @@ private:
                                             projected, kv_budget);
                                     return;
                                 }
+                            }
+                        }
+
+                        // [glimmer-kv-reserve] book-keeping admission gate (independent of prefill_exclusive,
+                        // default off). Reserve decode headroom per request so a running request is never
+                        // preempted because the pool filled up during its generation. The pool capacity is the
+                        // real unified size (n_ctx, the -c value), not the per-slot n_ctx. A lone request is
+                        // always admitted (otherwise it could deadlock). Idle slots' leftover prompts are
+                        // counted (they still hold cells until reused or purged); they are never evicted here,
+                        // the task simply waits for the running requests to finish.
+                        const int32_t kv_reserve = kv_reserve_tokens();
+                        if (kv_reserve > 0 && n_ctx > 0) {
+                            // reserve for this request: min(env, remaining generations if bounded, per-slot headroom)
+                            const int32_t n_predict = slot.task->params.n_predict;
+                            const int64_t remain_gen = n_predict > 0
+                                ? (int64_t) n_predict
+                                : (int64_t) kv_reserve; // unbounded: cap by the env value
+                            const int64_t headroom = (int64_t) slot.n_ctx - (int64_t) slot.prompt.n_tokens();
+                            int64_t reserve_new = std::min<int64_t>((int64_t) kv_reserve, std::max<int64_t>(remain_gen, (int64_t) 0));
+                            reserve_new = std::min(reserve_new, std::max<int64_t>(headroom, (int64_t) 0));
+
+                            int64_t projected = (int64_t) slot.task->n_tokens() + reserve_new;
+                            bool others = false;
+                            for (auto & other : slots) {
+                                if (&other == &slot) {
+                                    continue;
+                                }
+                                if (other.is_processing()) {
+                                    // running slot: its full prompt + its own decode reserve
+                                    others = true;
+                                    const int32_t op = other.task ? other.task->params.n_predict : -1;
+                                    const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve;
+                                    const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
+                                    projected += (int64_t) other.task->n_tokens()
+                                               + std::min<int64_t>((int64_t) kv_reserve, std::min(org, std::max(ohr, (int64_t) 0)));
+                                } else if (other.prompt.n_tokens() > 0) {
+                                    // idle slot holding a leftover prompt: its cells are still occupied
+                                    others = true;
+                                    projected += (int64_t) other.prompt.n_tokens();
+                                }
+                            }
+                            if (others && projected > (int64_t) n_ctx) {
+                                n_kv_budget_waits++;
+                                SRV_INF("[kv-reserve] slot %d task %d waits: n_tokens %d reserve %lld projected %lld > pool %d "
+                                        "(busy+idle slots counted, waits so far %lld)\n",
+                                        slot.id, slot.task->id, (int) slot.task->n_tokens(), (long long) reserve_new,
+                                        (long long) projected, n_ctx, (long long) n_kv_budget_waits);
+                                return;
                             }
                         }
 
