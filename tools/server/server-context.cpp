@@ -3525,6 +3525,13 @@ private:
                         }
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                        // [glimmer-cold-exclusive] the launch failed and the task is dropped: clear the
+                        // exclusive-start marker too (ids are unique so this is only hygiene, but it keeps
+                        // the marker from outliving the task it referred to). The pending marker is
+                        // self-healed by the update_slots() has_task() check next round.
+                        if (cold_launch_pending_id == id_task) {
+                            cold_launch_pending_id = -1;
+                        }
                         break; // drop the task
                     }
 
@@ -4717,6 +4724,10 @@ private:
                                 return;
                             }
                         }
+
+                        // admitted: reset the per-slot wait-log throttle so the next wait of this slot
+                        // (which may be a different task reusing the slot) logs its first wait at INFO
+                        slot.kv_reserve_wait_logged = -1;
 
                         slot.stats.update_prompt_start();
 
