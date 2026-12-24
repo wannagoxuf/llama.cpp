@@ -1213,6 +1213,62 @@ public:
     }
     int64_t n_kv_budget_waits = 0; // how many admissions were held back by the kv-reserve budget gate
 
+    // [glimmer-backfill] dequeue-time KV admission gate (default off). When GLIMMER_BACKFILL=1, a task that
+    // would not fit in the pool (projected occupancy over the pool capacity) is deferred at dequeue time
+    // instead of being launched and then held at the STARTED gate, so it does not occupy a slot while it
+    // waits and smaller tasks behind it can still be admitted (backfill). The admission formula is the same
+    // as the M18 STARTED gate (only running admitted slots count, idle leftovers are not counted). A task
+    // that waits longer than GLIMMER_BACKFILL_MAX_WAIT_MS blocks the queue head (anti-starvation): tasks
+    // with a higher id are deferred behind it until it can be admitted or is cancelled.
+    static bool backfill_enabled() {
+        const char * v = std::getenv("GLIMMER_BACKFILL");
+        return v && std::atoi(v) != 0;
+    }
+    static int64_t backfill_max_wait_ms() {
+        const char * v = std::getenv("GLIMMER_BACKFILL_MAX_WAIT_MS");
+        return (int64_t) std::strtol(v ? v : "120000", nullptr, 10);
+    }
+    int32_t backfill_block_task_id = -1;            // the task that waited too long and now blocks the queue head
+    int64_t backfill_block_start_ms = 0;            // when the blocking task started blocking (for the log)
+    std::unordered_map<int32_t, int64_t> backfill_first_wait_ms; // task id -> first defer time (anti-starvation aging)
+    int64_t backfill_retry_at_ms = 0;               // next time a periodic deferred retry is allowed (throttle)
+    int64_t backfill_wait_logged = -1;              // last projected value logged at INFO for the backfill wait (log throttle)
+    int64_t n_backfill_waits = 0;                   // how many tasks were held back by the backfill gate
+
+    // [glimmer-backfill] unified KV admission formula, shared by the M20 dequeue gate and the M18 STARTED
+    // gate (fallback). Returns true if admitting `task` keeps the projected pool occupancy within capacity.
+    // `reserve_new` is the decode headroom to reserve for this task (computed by the caller: the M18 gate
+    // clamps it by the slot headroom, the M20 dequeue gate has no slot yet so it uses the plain reserve).
+    // `self_slot` is the slot whose task is `task` (non-null for the M18 gate, whose slot is already STARTED
+    // and must not be double-counted); null for the M20 dequeue gate (the task is not on any slot yet).
+    // Only running admitted slots count toward the projection (same rule as M18: idle leftovers are not
+    // counted, they do not free themselves and counting them would make a lone request wait forever).
+    bool kv_admission_ok(const server_task & task, int64_t reserve_new, const server_slot * self_slot,
+                         int64_t * projected_out = nullptr) const {
+        if (n_ctx <= 0) {
+            if (projected_out) { *projected_out = 0; }
+            return true; // no pool configured: never gate
+        }
+        int64_t projected = (int64_t) task.n_tokens() + reserve_new;
+        bool others = false;
+        for (const auto & other : slots) {
+            if (&other == self_slot || !(other.is_processing() && other.kv_admitted)) {
+                continue;
+            }
+            others = true;
+            const int32_t op = other.task ? other.task->params.n_predict : -1;
+            const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve_tokens();
+            const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
+            projected += (int64_t) other.task->n_tokens()
+                       + std::min<int64_t>((int64_t) kv_reserve_tokens(), std::min(org, std::max(ohr, (int64_t) 0)));
+        }
+        if (projected_out) { *projected_out = projected; }
+        // lone admission (M18 deadlock guard): with no other admitted slot there is no headroom to wait for,
+        // so a lone request is always admitted even if it exceeds the pool on its own (it will hit the
+        // pool-full preempt fallback instead of waiting forever against nothing).
+        return !others || projected <= (int64_t) n_ctx;
+    }
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
@@ -3407,7 +3463,12 @@ private:
         }
         server_slot * slot = get_slot_by_id(cold_exclusive_slot_id);
         if (slot == nullptr || !slot->task || slot->task->id != cold_exclusive_task_id) {
-            // the slot was reused or the task is gone: the exclusive run is over
+            // the slot was reused or the task is gone: the exclusive run is over. Log it at INFO so the
+            // exclusive run does not end silently (T2 review: a silent clear made the "exclusive run over"
+            // event invisible when the slot was reused before the state machine reached GENERATING).
+            SRV_INF("[cold-exclusive] exclusive run ended early: slot %d task %d gone or reused (slot task %s)\n",
+                    cold_exclusive_slot_id, cold_exclusive_task_id,
+                    (slot && slot->task) ? std::to_string(slot->task->id).c_str() : "null");
             cold_exclusive_slot_id = -1;
             cold_exclusive_task_id = -1;
             return false;
@@ -3506,6 +3567,51 @@ private:
                             queue_tasks.defer(std::move(task));
                             break;
                         }
+                    }
+
+                    // [glimmer-backfill] dequeue-time KV admission gate (default off). A task that would not
+                    // fit in the pool is deferred here, before a slot is picked, so it does not occupy a slot
+                    // while it waits and smaller tasks behind it can still be admitted (backfill). The
+                    // projected occupancy uses the same formula as the M18 STARTED gate (only running admitted
+                    // slots count). Anti-starvation: a task that waits longer than the max-wait threshold
+                    // blocks the queue head, so higher-id tasks are held behind it instead of overtaking it.
+                    if (backfill_enabled()) {
+                        // 1. anti-starvation: a task that waited too long blocks the queue head; do not let
+                        //    later tasks overtake it (it is admitted as soon as it fits, or is cancelled)
+                        if (backfill_block_task_id >= 0 && id_task > backfill_block_task_id) {
+                            SRV_DBG("[backfill] task %d is blocking the queue head, defer task %d\n",
+                                    backfill_block_task_id, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                        // 2. admission check: would this task fit in the pool? reserve_new has no slot to clamp
+                        //    against yet (the task is not on a slot), so use the plain reserve bounded by n_predict
+                        const int32_t kv_reserve = kv_reserve_tokens();
+                        const int32_t n_predict = task.params.n_predict;
+                        const int64_t remain_gen = n_predict > 0 ? (int64_t) n_predict : (int64_t) kv_reserve;
+                        const int64_t reserve_new = std::min<int64_t>((int64_t) kv_reserve, std::max<int64_t>(remain_gen, (int64_t) 0));
+                        if (kv_reserve > 0 && !kv_admission_ok(task, reserve_new, nullptr)) {
+                            n_backfill_waits++;
+                            const int64_t now_ms = ggml_time_ms();
+                            auto it = backfill_first_wait_ms.find(id_task);
+                            if (it == backfill_first_wait_ms.end()) {
+                                backfill_first_wait_ms[id_task] = now_ms;
+                            }
+                            // log throttle: INFO on the first wait and on any change of the reason, DBG for repeats
+                            const bool first_or_changed = (backfill_wait_logged != reserve_new);
+                            backfill_wait_logged = reserve_new;
+                            if (first_or_changed) {
+                                SRV_INF("[backfill] task %d waits: n_tokens %d reserve %lld does not fit the pool %d (deferred, no slot occupied)\n",
+                                        id_task, (int) task.n_tokens(), (long long) reserve_new, n_ctx);
+                            } else {
+                                SRV_DBG("[backfill] task %d still waits (deferred, waits so far %lld)\n",
+                                        id_task, (long long) n_backfill_waits);
+                            }
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                        // admitted at dequeue time: clear any aging record for this task (it is starting now)
+                        backfill_first_wait_ms.erase(id_task);
                     }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
@@ -4081,6 +4187,56 @@ private:
                 && !queue_tasks.has_task(cold_pending_task_id)) {
             SRV_INF("[cold-exclusive] pending task %d is gone, releasing the wait\n", cold_pending_task_id);
             cold_pending_task_id = -1;
+        }
+
+        // [glimmer-backfill] self-heal: the task blocking the queue head may have been cancelled or dropped
+        // after a failed launch. If it is gone, release the block so the tasks held behind it are offered again.
+        if (backfill_block_task_id >= 0 && !queue_tasks.has_task(backfill_block_task_id)) {
+            SRV_INF("[backfill] blocking task %d is gone, releasing the queue head\n", backfill_block_task_id);
+            backfill_first_wait_ms.erase(backfill_block_task_id);
+            backfill_block_task_id = -1;
+        }
+        // [glimmer-backfill] anti-starvation aging: a deferred task that has waited longer than the max-wait
+        // threshold starts blocking the queue head, so later tasks cannot overtake it. Pick the longest waiter.
+        if (backfill_enabled() && backfill_block_task_id < 0 && !backfill_first_wait_ms.empty()) {
+            const int64_t now_ms = ggml_time_ms();
+            const int64_t max_wait_ms = backfill_max_wait_ms();
+            int32_t longest_id = -1;
+            int64_t longest_wait = 0;
+            for (const auto & kv : backfill_first_wait_ms) {
+                if (!queue_tasks.has_task(kv.first)) {
+                    continue; // cancelled/dropped: skip this stale record
+                }
+                const int64_t waited = now_ms - kv.second;
+                if (waited > max_wait_ms && waited > longest_wait) {
+                    longest_wait = waited;
+                    longest_id = kv.first;
+                }
+            }
+            if (longest_id >= 0) {
+                backfill_block_task_id = longest_id;
+                backfill_block_start_ms = now_ms;
+                SRV_INF("[backfill] task %d waited %lld ms, blocking the queue head\n",
+                        longest_id, (long long) longest_wait);
+            }
+            // prune aging records of tasks that are no longer queued
+            for (auto it = backfill_first_wait_ms.begin(); it != backfill_first_wait_ms.end(); ) {
+                if (!queue_tasks.has_task(it->first)) {
+                    it = backfill_first_wait_ms.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // [glimmer-backfill] periodic deferred retry (throttled): a task deferred by the backfill gate waits
+        // for global pool headroom, which may appear without a slot-release event. Offer the deferred tasks
+        // again so they re-pass the gate. update_slots runs on every decode step, so throttle to 250 ms.
+        if (backfill_enabled() && queue_tasks.queue_tasks_deferred_size() > 0) {
+            const int64_t now_ms = ggml_time_ms();
+            if (now_ms >= backfill_retry_at_ms) {
+                backfill_retry_at_ms = now_ms + 250;
+                queue_tasks.pop_deferred_tasks(-1);
+            }
         }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -4683,7 +4839,11 @@ private:
                     if (slot.state == SLOT_STATE_STARTED) {
                         // [glimmer-prefill-exclusive] KV admission: wait while projected occupancy exceeds the budget.
                         // A lone request is always admitted (otherwise it could deadlock against the budget).
-                        if (prefill_exclusive) {
+                        // [glimmer-backfill] short-circuited when the backfill gate is on: the backfill gate
+                        // already admits at dequeue time with the pool-capacity formula, so this per-slot budget
+                        // gate would only re-block with a different (smaller) budget and reintroduce the
+                        // head-of-line blocking the backfill gate removes.
+                        if (prefill_exclusive && !backfill_enabled()) {
                             // KV budget: env GLIMMER_KV_BUDGET_TOKENS overrides, else follow the
                             // configured context size (the unified KV pool is n_ctx cells total)
                             const int32_t kv_budget = kv_budget_tokens > 0 ? kv_budget_tokens
@@ -4724,30 +4884,16 @@ private:
                             int64_t reserve_new = std::min<int64_t>((int64_t) kv_reserve, std::max<int64_t>(remain_gen, (int64_t) 0));
                             reserve_new = std::min(reserve_new, std::max<int64_t>(headroom, (int64_t) 0));
 
-                            // Admission formula (R1 fix): only RUNNING slots count toward the projection.
-                            // Idle slots' leftover prompts are deliberately NOT counted: they do not free
-                            // themselves, so counting them would make a lone request wait forever against
-                            // nothing (deadlock). M18 is a pure increment over the old behavior (it only
-                            // adds the decode reserve); the "idle leftover fills the pool" problem is a
-                            // separate, pre-existing issue and is left as a known limitation.
-                            int64_t projected = (int64_t) slot.task->n_tokens() + reserve_new;
-                            bool others = false;
-                            for (auto & other : slots) {
-                                // count only slots that already hold budget (admitted); a slot launched in
-                                // the same round but not yet through the gate is not counted, so slots are
-                                // admitted one by one in slot order instead of all seeing each other
-                                if (&other == &slot || !(other.is_processing() && other.kv_admitted)) {
-                                    continue;
-                                }
-                                // admitted slot: its full prompt + its own decode reserve
-                                others = true;
-                                const int32_t op = other.task ? other.task->params.n_predict : -1;
-                                const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve;
-                                const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
-                                projected += (int64_t) other.task->n_tokens()
-                                           + std::min<int64_t>((int64_t) kv_reserve, std::min(org, std::max(ohr, (int64_t) 0)));
-                            }
-                            if (others && projected > (int64_t) n_ctx) {
+                            // [glimmer-backfill] admission via the shared formula (kv_admission_ok): only
+                            // RUNNING admitted slots count, idle leftovers are not counted (same rule as the
+                            // M20 dequeue gate and the R1 fix). The gate is kept as a fallback: with the
+                            // backfill gate on, a task is normally admitted at dequeue time, but the pool can
+                            // still fill between dequeue and this STARTED gate (other slots launching), so the
+                            // STARTED gate re-checks. self_slot = &slot excludes this slot (its task is the
+                            // one being admitted and is not yet marked kv_admitted).
+                            int64_t projected = 0;
+                            const bool ok = kv_admission_ok(*slot.task, reserve_new, &slot, &projected);
+                            if (!ok) {
                                 n_kv_budget_waits++;
                                 // R3 fix: log the first wait and any change of the projected/ reason at INFO,
                                 // the repeats (the slot stays STARTED across update_slots rounds) at DBG, so a
