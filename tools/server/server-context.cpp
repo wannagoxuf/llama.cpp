@@ -1244,7 +1244,7 @@ public:
     // Only running admitted slots count toward the projection (same rule as M18: idle leftovers are not
     // counted, they do not free themselves and counting them would make a lone request wait forever).
     bool kv_admission_ok(const server_task & task, int64_t reserve_new, const server_slot * self_slot,
-                         int64_t * projected_out = nullptr) const {
+                         int64_t * projected_out = nullptr, bool count_non_idle = false) const {
         if (n_ctx <= 0) {
             if (projected_out) { *projected_out = 0; }
             return true; // no pool configured: never gate
@@ -1252,7 +1252,18 @@ public:
         int64_t projected = (int64_t) task.n_tokens() + reserve_new;
         bool others = false;
         for (const auto & other : slots) {
-            if (&other == self_slot || !(other.is_processing() && other.kv_admitted)) {
+            if (&other == self_slot) {
+                continue;
+            }
+            // count_non_idle (M20 dequeue gate): count every non-idle slot's full task, including slots
+            // still prefilling whose kv_admitted is not set yet, so the dequeue-time projection reflects the
+            // real pool occupancy and a task that would not fit is deferred before it takes a slot. This
+            // avoids the race where the gate sees room (other slots not yet admitted), admits the task, and
+            // the pool fills up by the time it reaches the STARTED gate.
+            // admitted-only (M18 STARTED gate, count_non_idle = false): count only slots that already hold
+            // budget, so slots launched in the same round are admitted one by one in slot order.
+            const bool counted = count_non_idle ? other.is_processing() : (other.is_processing() && other.kv_admitted);
+            if (!counted) {
                 continue;
             }
             others = true;
@@ -1263,7 +1274,7 @@ public:
                        + std::min<int64_t>((int64_t) kv_reserve_tokens(), std::min(org, std::max(ohr, (int64_t) 0)));
         }
         if (projected_out) { *projected_out = projected; }
-        // lone admission (M18 deadlock guard): with no other admitted slot there is no headroom to wait for,
+        // lone admission (M18 deadlock guard): with no other counted slot there is no headroom to wait for,
         // so a lone request is always admitted even if it exceeds the pool on its own (it will hit the
         // pool-full preempt fallback instead of waiting forever against nothing).
         return !others || projected <= (int64_t) n_ctx;
@@ -3590,7 +3601,7 @@ private:
                         const int32_t n_predict = task.params.n_predict;
                         const int64_t remain_gen = n_predict > 0 ? (int64_t) n_predict : (int64_t) kv_reserve;
                         const int64_t reserve_new = std::min<int64_t>((int64_t) kv_reserve, std::max<int64_t>(remain_gen, (int64_t) 0));
-                        if (kv_reserve > 0 && !kv_admission_ok(task, reserve_new, nullptr)) {
+                        if (kv_reserve > 0 && !kv_admission_ok(task, reserve_new, nullptr, nullptr, true)) {
                             n_backfill_waits++;
                             const int64_t now_ms = ggml_time_ms();
                             auto it = backfill_first_wait_ms.find(id_task);
