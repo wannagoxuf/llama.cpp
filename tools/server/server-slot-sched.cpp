@@ -720,9 +720,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
-        limit_size = std::max<size_t>(1, 0.4*size());
+        // [no-recompute] shrink the limit, but never below the states we already hold: cutting them
+        // loose would drop archives that sessions still need (a lost archive means a full recompute).
+        limit_size = std::max<size_t>(size(), 1024ull*1024ull*1024ull);
 
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+        SRV_WRN(" - cache size limit reduced to %.3f MiB (floor: current usage, min 1 GiB)\n", limit_size / (1024.0 * 1024.0));
 
         update();
 

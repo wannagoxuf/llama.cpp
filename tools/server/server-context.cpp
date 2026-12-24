@@ -395,6 +395,9 @@ struct server_slot {
     llama_tokens preempt_tokens;
     decltype(server_prompt::checkpoints) preempt_checkpoints;
     slot_state   preempt_state = SLOT_STATE_IDLE;
+    // [no-recompute] how many times restoring the archived state failed on resume; after 3 the
+    // preempted prompt is replayed instead (the archive itself was likely lost)
+    int          preempt_restore_fails = 0;
     uint64_t     preempt_epoch = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
@@ -403,6 +406,18 @@ struct server_slot {
         }
 
         const int64_t t_start = ggml_time_us();
+
+        // [no-recompute] this exact state may already be cached (e.g. archived on an earlier release).
+        // alloc() answers that case with nullptr, which the eviction paths used to read as a failure
+        // and purged the slot - destroying a session whose cache was actually intact. Detect it here
+        // and report success.
+        for (const auto & st : prompt_cache.states) {
+            if (are_lora_equal(st.prompt.lora, prompt.lora) &&
+                    st.prompt.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size()) {
+                SRV_TRC("%s", " - prompt state is already fully cached, skipping\n");
+                return true;
+            }
+        }
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -516,6 +531,7 @@ struct server_slot {
 
         preempt_tokens.clear();
         preempt_checkpoints.clear();
+        preempt_restore_fails = 0;
 
         task_prev = std::move(task);
         task.reset();
@@ -2292,7 +2308,10 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    // returns false when the cached state could not be restored right now: the caller must defer the
+    // task instead of launching it - launching would recompute the whole prompt from scratch (hundreds
+    // of seconds), while waiting for a slot release and retrying the restore is seconds. [no-recompute]
+    bool update_prompt_cache(server_slot & slot, const server_task & task, bool force_restore = false) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -2315,11 +2334,12 @@ private:
                 return v == nullptr || atoi(v) != 0;
             }();
 
+            bool restore_ok = true;
             if (params_base.kv_unified && idle_keep_enabled() && restore_evict) {
                 int n_evict_rounds = 0;
                 bool loaded = false;
                 while (n_evict_rounds < (int) slots.size()) {
-                    const int64_t freed = evict_one_idle_for_restore(slot.id);
+                    const int64_t freed = evict_one_idle_for_restore(slot.id, force_restore);
                     if (freed <= 0) {
                         break; // nothing more evictable
                     }
@@ -2332,9 +2352,12 @@ private:
                     slot.prompt_clear();
                 }
 
-                if (!loaded && n_evict_rounds > 0) {
-                    SLT_ERR(slot, "restore failed after evicting %d idle slot(s): the pool cannot free enough cells "
-                            "(active sessions occupy the pool; a full recompute will follow)\n", n_evict_rounds);
+                if (!loaded) {
+                    // [no-recompute] the pool cannot free enough cells right now: do NOT fall through to
+                    // a full recompute. The caller defers the task and the next slot release retries it.
+                    restore_ok = false;
+                    SLT_WRN(slot, "[no-recompute] restore failed after evicting %d idle slot(s): the pool is busy, "
+                            "the task will wait instead of recomputing\n", n_evict_rounds);
                 }
             } else if (params_base.kv_unified && params_base.cache_idle_slots) {
                 // fallback: old behavior (clear all idle slots, retry once)
@@ -2344,13 +2367,25 @@ private:
 
                 if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
                     slot.prompt_clear();
+                    restore_ok = false;
+                    SLT_WRN(slot, "%s", "[no-recompute] restore failed after clearing idle slots: the task will wait "
+                            "instead of recomputing\n");
                 }
+            }
+            if (!restore_ok) {
+                prompt_cache->update();
+
+                SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+                return false;
             }
         }
 
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        return true;
     }
 
     // return true if at least one slot has been cleared
@@ -2378,19 +2413,24 @@ private:
                 // restore its state via prompt_load instead of recomputing everything. If the save is
                 // refused (over the cache limit, or no cache), say so and fall back to the old purge.
                 bool archived = false;
-                if (prompt_cache && params_base.cache_idle_slots && slot.prompt_save(*prompt_cache)) {
-                    prompt_cache->update();
-                    archived = true;
+                if (prompt_cache && params_base.cache_idle_slots) {
+                    archived = slot.prompt_save(*prompt_cache);
+                    if (archived) {
+                        prompt_cache->update();
+                    }
                 }
 
-                if (archived) {
-                    SRV_INF("archived slot %d (%zu tokens) to the prompt cache before purging its KV cells\n",
+                if (!archived) {
+                    // [no-recompute] the archive failed (host OOM or no cache configured): purging here
+                    // would destroy the only copy of this session. Keep the slot intact, free nothing,
+                    // and let callers wait - a lost cache costs a full recompute, waiting costs seconds.
+                    SRV_WRN("slot %d cannot be archived (%zu tokens): keeping its cache, nothing was freed\n",
                             slot.id, slot.prompt.tokens.size());
-                } else {
-                    SRV_WRN("purging slot %d with %zu tokens (could not archive it: the cache will be "
-                            "lost and a repeat request will recompute)\n",
-                            slot.id, slot.prompt.tokens.size());
+                    return false;
                 }
+
+                SRV_INF("archived slot %d (%zu tokens) to the prompt cache before purging its KV cells\n",
+                        slot.id, slot.prompt.tokens.size());
 
                 slot.prompt_clear();
 
@@ -2407,7 +2447,7 @@ private:
     // [restore-fix] evict exactly one idle slot (LRU, archive first, protect the sticky target slots of queued tasks).
     // Returns tokens freed (0 if nothing evictable). Used by the restore path to free cells
     // gradually for a pending prompt_load, instead of clearing all idle slots at once.
-    int64_t evict_one_idle_for_restore(int32_t id_slot_keep) {
+    int64_t evict_one_idle_for_restore(int32_t id_slot_keep, bool ignore_protection = false) {
         if (!prompt_cache || slots.empty()) {
             return 0;
         }
@@ -2420,7 +2460,10 @@ private:
             }
         };
 
-        // (1) sticky target slot of every queued task
+        // (1) sticky target slot of every queued task. Skipped entirely in force mode: when nothing
+        // is running, a queued task that sleeps in the deferred queue would otherwise protect its
+        // sticky slot forever and starve every restore (protection ring deadlock). [no-recompute]
+        if (!ignore_protection) {
         queue_tasks.for_each_queued_task([&](const server_task & qt) {
             if (qt.tokens.empty()) {
                 return;
@@ -2438,6 +2481,7 @@ private:
                 mark_protected(*best);
             }
         });
+        }
 
         const int64_t now_us = ggml_time_us();
 
@@ -2462,6 +2506,14 @@ private:
             }
         }
         if (victim == nullptr) {
+            // [no-recompute] diagnostic: show exactly why no slot is evictable
+            SRV_WRN("[kv-evict-restore] no victim: keep=%d, deferred=%zu, slots:", id_slot_keep,
+                    queue_tasks.queue_tasks_deferred_size());
+            for (size_t i = 0; i < slots.size(); ++i) {
+                SRV_WRN("[kv-evict-restore]   slot %d: prot=%d proc=%d n_tok=%d",
+                        slots[i].id, protected_slot[i] ? 1 : 0, slots[i].is_processing() ? 1 : 0,
+                        slots[i].prompt.n_tokens());
+            }
             return 0;
         }
 
@@ -2470,18 +2522,22 @@ private:
         const size_t state_size = llama_state_seq_get_size_ext(ctx_tgt, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE)
                                + (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
         bool archived = false;
-        if (params_base.cache_idle_slots && victim->prompt_save(*prompt_cache)) {
-            prompt_cache->update();
-            archived = true;
+        if (params_base.cache_idle_slots) {
+            archived = victim->prompt_save(*prompt_cache);
+            if (archived) {
+                prompt_cache->update();
+            }
         }
-        if (archived) {
-            SRV_INF("[kv-evict-restore] slot %d archived %zu tokens (%.1f MiB) to free cells for restore (LRU, t_last %lld ms ago)\n",
-                    victim->id, n_tokens, state_size / (1024.0 * 1024.0),
-                    (long long) ((now_us - victim->t_last_used) / 1000));
-        } else {
-            SRV_WRN("[kv-evict-restore] slot %d purged %zu tokens without archiving (cache full or disabled)\n",
+        if (!archived) {
+            // [no-recompute] cannot archive this session: purging it would destroy the only copy.
+            // Report zero freed cells so the restore loop stops and the task waits instead.
+            SRV_WRN("[kv-evict-restore] slot %d cannot be archived (%zu tokens): keeping its cache, nothing was freed\n",
                     victim->id, n_tokens);
+            return 0;
         }
+        SRV_INF("[kv-evict-restore] slot %d archived %zu tokens (%.1f MiB) to free cells for restore (LRU, t_last %lld ms ago)\n",
+                victim->id, n_tokens, state_size / (1024.0 * 1024.0),
+                (long long) ((now_us - victim->t_last_used) / 1000));
         victim->prompt_clear();
         n_kv_evictions++;
         return (int64_t) n_tokens;
@@ -2552,6 +2608,7 @@ private:
         int64_t freed = 0;
         while (freed < need_tokens) {
             server_slot * victim = nullptr;
+            size_t victim_idx = 0;
             int64_t victim_t_last = INT64_MAX;
             for (size_t i = 0; i < slots.size(); ++i) {
                 auto & s = slots[i];
@@ -2564,6 +2621,7 @@ private:
                 if (s.t_last_used < victim_t_last) {
                     victim_t_last = s.t_last_used;
                     victim = &s;
+                    victim_idx = i;
                 }
             }
             if (victim == nullptr) {
@@ -2575,18 +2633,23 @@ private:
             const size_t state_size = llama_state_seq_get_size_ext(ctx_tgt, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE)
                                    + (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
             bool archived = false;
-            if (params_base.cache_idle_slots && victim->prompt_save(*prompt_cache)) {
-                prompt_cache->update();
-                archived = true;
+            if (params_base.cache_idle_slots) {
+                archived = victim->prompt_save(*prompt_cache);
+                if (archived) {
+                    prompt_cache->update();
+                }
             }
-            if (archived) {
-                SRV_INF("[kv-evict] slot %d archived %zu tokens (%.1f MiB) before purge (LRU, t_last %lld ms ago)\n",
-                        victim->id, n_tokens, state_size / (1024.0 * 1024.0),
-                        (long long) ((now_us - victim->t_last_used) / 1000));
-            } else {
-                SRV_WRN("[kv-evict] slot %d purged %zu tokens without archiving (cache full or disabled: a repeat "
-                        "request will recompute)\n", victim->id, n_tokens);
+            if (!archived) {
+                // [no-recompute] cannot archive this session: never purge the only copy. Protect the slot
+                // for the rest of this loop and try another victim; admission waits if none fits.
+                SRV_WRN("[kv-evict] slot %d cannot be archived (%zu tokens): keeping its cache, skipping it\n",
+                        victim->id, n_tokens);
+                protected_slot[victim_idx] = true;
+                continue;
             }
+            SRV_INF("[kv-evict] slot %d archived %zu tokens (%.1f MiB) before purge (LRU, t_last %lld ms ago)\n",
+                    victim->id, n_tokens, state_size / (1024.0 * 1024.0),
+                    (long long) ((now_us - victim->t_last_used) / 1000));
             victim->prompt_clear();
             freed += (int64_t) n_tokens;
             n_kv_evictions++;
@@ -3931,9 +3994,42 @@ private:
                         }
                     }
 
-                    // the task is not deferred past this point
+                    // the task is not deferred past this point - unless the cached state cannot be
+                    // restored right now. Launching anyway would recompute the whole prompt from
+                    // scratch; waiting for a slot release to retry the restore is seconds. [no-recompute]
                     if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                        static int64_t t_last_restore_defer = 0;
+                        if (!update_prompt_cache(*slot, task)) {
+                            // [no-recompute] waiting only pays off if a running slot will eventually
+                            // release and wake the deferred task. With nothing running nothing will
+                            // ever release: retry right now with protections lifted - every slot is
+                            // idle, so every residue is archived before its cells are freed and no
+                            // cache is lost. Only a state larger than the whole pool can still fail,
+                            // and waiting cannot fix that either.
+                            bool any_processing = false;
+                            for (const auto & s : slots) {
+                                if (s.is_processing()) { any_processing = true; break; }
+                            }
+                            if (!any_processing && update_prompt_cache(*slot, task, /*force_restore=*/true)) {
+                                SLT_INF(*slot, "[no-recompute] task %d restored after force-evicting idle residues "
+                                        "(nothing was running, nothing was lost)\n", id_task);
+                                // fall through to launch
+                            } else if (!any_processing) {
+                                SLT_ERR(*slot, "[no-recompute] task %d: cached state exceeds the whole pool even with "
+                                        "every slot evicted - cannot restore, failing the request\n", id_task);
+                                send_error(*slot, "cached state exceeds the KV pool capacity");
+                                break;
+                            } else {
+                                const int64_t t_now_us = ggml_time_us();
+                                if (t_now_us - t_last_restore_defer > 5 * 1000 * 1000) {
+                                    t_last_restore_defer = t_now_us;
+                                    SRV_INF("[no-recompute] task %d waits: cached state does not fit the busy pool "
+                                            "(deferred, the next slot release retries the restore)\n", id_task);
+                                }
+                                queue_tasks.defer(std::move(task));
+                                break;
+                            }
+                        }
                     }
 
                     const auto donor = find_donor(*slot, task);
@@ -5093,10 +5189,38 @@ private:
                     return;
                 }
 
-                // paused because the KV cache was full: recompute the tokens it had, then go on where it was
+                // paused because the KV cache was full: restore the archived state if we saved one,
+                // then recompute only the tokens it does not cover [no-recompute]
                 if (slot.state == SLOT_STATE_PREEMPTED) {
                     if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
+                    }
+
+                    // [no-recompute] try to restore the archived state first: a hit turns a full
+                    // re-prefill of the preempted prompt into a seconds-long state load. If the pool is
+                    // still too busy to restore, wait for the next round instead of replaying everything;
+                    // after 3 failures fall back to the replay below (the archive itself was likely lost).
+                    if (slot.preempt_restore_fails < 3 && prompt_cache && slot.prompt.tokens.empty() && !slot.preempt_tokens.empty()) {
+                        const server_tokens preempt_wrapped(slot.preempt_tokens, /*has_mtmd=*/ false);
+                        const auto lora_preempt = slot.task ? get_task_lora(*slot.task) : slot.prompt.lora;
+                        if (slot.prompt_load(*prompt_cache, preempt_wrapped, lora_preempt)) {
+                            // the restored state must be a prefix of the preempted sequence, otherwise
+                            // the replay below would append tokens to a mismatched context
+                            const int lcp_restored = preempt_wrapped.get_common_prefix(slot.prompt.tokens);
+                            if (lcp_restored == (int) slot.prompt.n_tokens() && slot.prompt.n_tokens() <= (int32_t) slot.preempt_tokens.size()) {
+                                SLT_INF(slot, "[no-recompute] restored the archived state (%d tokens), only the missing tail is recomputed\n",
+                                        slot.prompt.n_tokens());
+                            } else {
+                                SLT_WRN(slot, "%s", "[no-recompute] restored state does not match the preempted sequence, dropping it\n");
+                                slot.prompt_clear();
+                            }
+                        } else {
+                            ++slot.preempt_restore_fails;
+                            if (slot.preempt_restore_fails < 3) {
+                                return; // pool still busy: wait for the next round, replaying would cost a full recompute
+                            }
+                            SLT_WRN(slot, "%s", "[no-recompute] restore keeps failing, falling back to replaying the preempted prompt\n");
+                        }
                     }
 
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
@@ -5960,10 +6084,33 @@ private:
             victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+            victim->preempt_restore_fails = 0;
         }
+
+        // [no-recompute] archive the state before freeing the cells: resume restores it in seconds
+        // instead of re-prefilling the whole preempted prompt. If the archive fails, resume still
+        // tries the restore and only replays as a last resort, so preempting remains safe.
+        const bool preempt_archived = [&] {
+            if (!prompt_cache || !params_base.cache_idle_slots) {
+                return false; // no cache configured: legacy replay path remains
+            }
+            if (!victim->prompt_save(*prompt_cache)) {
+                return false;
+            }
+            prompt_cache->update();
+            return true;
+        } ();
 
         metrics.n_kv_preempted++;
         metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
+        if (preempt_archived) {
+            SRV_INF("[no-recompute] preempted slot %d: archived %zu tokens, its resume will restore instead of recompute\n",
+                    victim->id, victim->prompt.tokens.size());
+        } else {
+            SRV_WRN("[no-recompute] preempted slot %d: archiving %zu tokens failed, the prompt will be replayed on resume\n",
+                    victim->id, victim->prompt.tokens.size());
+        }
 
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
@@ -6050,9 +6197,27 @@ private:
                 std::string err;
 
                 if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
+                    // [no-recompute] the pool is completely full and even one token does not fit.
+                    // Failing every running request would destroy all of their caches and force several
+                    // full recomputes later. Fail only the requesting slot: its client retries, the
+                    // request re-enters through admission (which waits instead of recomputing), and
+                    // every other session keeps its cache intact.
                     err = "Context size has been exceeded.";
+
+                    const int32_t id_offended = batch.tokens[off].id_slot;
+                    for (auto & slot : slots) {
+                        if (slot.id == id_offended && slot.is_processing()) {
+                            SRV_ERR("%s on slot %d, off = %d, n_batch = %d, ret = %d (only this slot fails; the others keep their cache)\n",
+                                    err.c_str(), id_offended, off, n_batch, ret);
+                            send_error(slot, err);
+                            slot.release();
+                            slot.prompt_clear();
+                            break;
+                        }
+                    }
+
+                    // stop, do not retry with smaller batch size
+                    throw std::runtime_error(err);
                 }
 
                 if (ret == -1) {
