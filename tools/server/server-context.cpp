@@ -1192,6 +1192,7 @@ public:
     int32_t cold_exclusive_slot_id = -1; // the slot running the cold-large task in exclusive mode
     int32_t cold_exclusive_task_id = -1; // the task id of the cold-large task being run exclusively
     int64_t cold_wait_start_ms = 0;      // when the cold-large task started waiting (for the log line)
+    int32_t cold_waited_task_id = -1;   // the task that actually went through the wait path (for an honest log line)
 
     // [glimmer-kv-reserve] env-gated book-keeping reservation (default off). When GLIMMER_KV_RESERVE > 0
     // (tokens), admitting a new prompt also reserves decode headroom so a running request is never forced
@@ -3471,6 +3472,7 @@ private:
                                 // wait for the running requests to drain; tasks after this one are held back too
                                 if (cold_pending_task_id < 0) {
                                     cold_pending_task_id = id_task;
+                                    cold_waited_task_id = id_task;
                                     cold_wait_start_ms = ggml_time_ms();
                                     SRV_INF("[cold-exclusive] cold-large task %d waits: n_prompt %d, %zu slot(s) busy, drain first\n",
                                             id_task, (int) task.tokens.size(),
@@ -3568,8 +3570,16 @@ private:
                             cold_launch_pending_id = -1;
                             cold_exclusive_slot_id = slot->id;
                             cold_exclusive_task_id = id_task;
-                            SRV_INF("[cold-exclusive] cold-large task %d started exclusively on slot %d after waiting %lld ms\n",
-                                    id_task, slot->id, (long long) (ggml_time_ms() - cold_wait_start_ms));
+                            if (cold_waited_task_id == id_task) {
+                                SRV_INF("[cold-exclusive] cold-large task %d started exclusively on slot %d after waiting %lld ms\n",
+                                        id_task, slot->id, (long long) (ggml_time_ms() - cold_wait_start_ms));
+                                cold_waited_task_id = -1;
+                            } else {
+                                // this task never went through the wait path (all slots were already idle
+                                // when it was dequeued): do not print a stale wait time
+                                SRV_INF("[cold-exclusive] cold-large task %d started exclusively on slot %d (no wait)\n",
+                                        id_task, slot->id);
+                            }
                         }
                     }
 
