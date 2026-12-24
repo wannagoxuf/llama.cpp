@@ -2239,7 +2239,26 @@ private:
             }
 
             if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+                // [glimmer-kv-reserve] archive before purging: the leftover prompt is a previous
+                // request's KV; dropping it without saving forces a full recompute if that request
+                // comes back. Save it to the prompt cache first (same as cache_idle_slots does for a
+                // single slot), then clear the cells. The archive lets the next same-prefix request
+                // restore its state via prompt_load instead of recomputing everything. If the save is
+                // refused (over the cache limit, or no cache), say so and fall back to the old purge.
+                bool archived = false;
+                if (prompt_cache && params_base.cache_idle_slots && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                    archived = true;
+                }
+
+                if (archived) {
+                    SRV_INF("archived slot %d (%zu tokens) to the prompt cache before purging its KV cells\n",
+                            slot.id, slot.prompt.tokens.size());
+                } else {
+                    SRV_WRN("purging slot %d with %zu tokens (could not archive it: the cache will be "
+                            "lost and a repeat request will recompute)\n",
+                            slot.id, slot.prompt.tokens.size());
+                }
 
                 slot.prompt_clear();
 
