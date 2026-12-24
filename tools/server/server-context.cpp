@@ -339,6 +339,10 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
+    // [glimmer-kv-reserve] last projected value logged for this slot's admission wait (R3 log throttle:
+    // log INFO on the first wait and on any change, DBG for the repeats while the slot stays STARTED)
+    int64_t kv_reserve_wait_logged = -1;
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -1182,6 +1186,9 @@ public:
         return v ? std::atof(v) : 0.10;
     }
     int32_t cold_pending_task_id = -1;   // a cold-large task is queued, waiting for the slots to drain
+    int32_t cold_launch_pending_id = -1; // the cold-large task that is about to start exclusively (set on the
+                                         // all-idle fall-through path, consumed right after a successful launch
+                                         // so the "started exclusively" log only fires for a real exclusive start)
     int32_t cold_exclusive_slot_id = -1; // the slot running the cold-large task in exclusive mode
     int32_t cold_exclusive_task_id = -1; // the task id of the cold-large task being run exclusively
     int64_t cold_wait_start_ms = 0;      // when the cold-large task started waiting (for the log line)
@@ -3454,9 +3461,11 @@ private:
                                 queue_tasks.defer(std::move(task));
                                 break;
                             }
-                            // all slots idle: start it and enter exclusive mode
-                            // (falls through to the normal select/launch below, the exclusive slot is
-                            //  recorded right after a successful launch)
+                            // all slots idle: start it and enter exclusive mode. Mark it so the
+                            // post-launch hook records the exclusive run and logs it only for this real
+                            // exclusive start (a cold-large task that warmed up and starts normally later
+                            // never sets this marker, so its launch log is not mistaken for an exclusive one).
+                            cold_launch_pending_id = id_task;
                         }
                         // 3. not cold large, but a cold-large task is still waiting: hold tasks that come
                         //    after it in the queue (higher id) so it is not starved; earlier ones proceed
@@ -3519,14 +3528,23 @@ private:
                         break; // drop the task
                     }
 
-                    // [glimmer-cold-exclusive] if the launched task was the pending cold-large one and all
-                    // slots were idle, it now runs exclusively; drop the pending marker and record the run.
-                    if (cold_exclusive_enabled() && cold_pending_task_id == id_task) {
-                        cold_pending_task_id = -1;
-                        cold_exclusive_slot_id = slot->id;
-                        cold_exclusive_task_id = id_task;
-                        SRV_INF("[cold-exclusive] cold-large task %d started exclusively on slot %d after waiting %lld ms\n",
-                                id_task, slot->id, (long long) (ggml_time_ms() - cold_wait_start_ms));
+                    // [glimmer-cold-exclusive] post-launch hook. Two independent things:
+                    //  - drop the pending marker whenever this task was the one we were waiting for (it is
+                    //    no longer queued, whatever the reason it is starting now);
+                    //  - record the exclusive run and log it ONLY for a real exclusive start (the task that
+                    //    took the all-idle fall-through path, marked by cold_launch_pending_id). A cold-large
+                    //    task that warmed up while waiting and starts normally must not be logged as exclusive.
+                    if (cold_exclusive_enabled()) {
+                        if (cold_pending_task_id == id_task) {
+                            cold_pending_task_id = -1;
+                        }
+                        if (cold_launch_pending_id == id_task) {
+                            cold_launch_pending_id = -1;
+                            cold_exclusive_slot_id = slot->id;
+                            cold_exclusive_task_id = id_task;
+                            SRV_INF("[cold-exclusive] cold-large task %d started exclusively on slot %d after waiting %lld ms\n",
+                                    id_task, slot->id, (long long) (ggml_time_ms() - cold_wait_start_ms));
+                        }
                     }
 
                     if (donor.id_slot != -1) {
@@ -4009,6 +4027,15 @@ private:
     }
 
     void update_slots() {
+        // [glimmer-cold-exclusive] self-heal: the cold-large task we are waiting for may have been
+        // cancelled (cleanup_pending_task() removes it from every queue on the HTTP thread) or dropped
+        // after a failed launch. If it is gone, release the pending marker so the tasks held back behind
+        // it are offered again; otherwise the gate would defer them forever (service deadlock).
+        if (cold_exclusive_enabled() && cold_pending_task_id >= 0
+                && !queue_tasks.has_task(cold_pending_task_id)) {
+            SRV_INF("[cold-exclusive] pending task %d is gone, releasing the wait\n", cold_pending_task_id);
+            cold_pending_task_id = -1;
+        }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -4651,32 +4678,42 @@ private:
                             int64_t reserve_new = std::min<int64_t>((int64_t) kv_reserve, std::max<int64_t>(remain_gen, (int64_t) 0));
                             reserve_new = std::min(reserve_new, std::max<int64_t>(headroom, (int64_t) 0));
 
+                            // Admission formula (R1 fix): only RUNNING slots count toward the projection.
+                            // Idle slots' leftover prompts are deliberately NOT counted: they do not free
+                            // themselves, so counting them would make a lone request wait forever against
+                            // nothing (deadlock). M18 is a pure increment over the old behavior (it only
+                            // adds the decode reserve); the "idle leftover fills the pool" problem is a
+                            // separate, pre-existing issue and is left as a known limitation.
                             int64_t projected = (int64_t) slot.task->n_tokens() + reserve_new;
                             bool others = false;
                             for (auto & other : slots) {
-                                if (&other == &slot) {
+                                if (&other == &slot || !other.is_processing()) {
                                     continue;
                                 }
-                                if (other.is_processing()) {
-                                    // running slot: its full prompt + its own decode reserve
-                                    others = true;
-                                    const int32_t op = other.task ? other.task->params.n_predict : -1;
-                                    const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve;
-                                    const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
-                                    projected += (int64_t) other.task->n_tokens()
-                                               + std::min<int64_t>((int64_t) kv_reserve, std::min(org, std::max(ohr, (int64_t) 0)));
-                                } else if (other.prompt.n_tokens() > 0) {
-                                    // idle slot holding a leftover prompt: its cells are still occupied
-                                    others = true;
-                                    projected += (int64_t) other.prompt.n_tokens();
-                                }
+                                // running slot: its full prompt + its own decode reserve
+                                others = true;
+                                const int32_t op = other.task ? other.task->params.n_predict : -1;
+                                const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve;
+                                const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
+                                projected += (int64_t) other.task->n_tokens()
+                                           + std::min<int64_t>((int64_t) kv_reserve, std::min(org, std::max(ohr, (int64_t) 0)));
                             }
                             if (others && projected > (int64_t) n_ctx) {
                                 n_kv_budget_waits++;
-                                SRV_INF("[kv-reserve] slot %d task %d waits: n_tokens %d reserve %lld projected %lld > pool %d "
-                                        "(busy+idle slots counted, waits so far %lld)\n",
-                                        slot.id, slot.task->id, (int) slot.task->n_tokens(), (long long) reserve_new,
-                                        (long long) projected, n_ctx, (long long) n_kv_budget_waits);
+                                // R3 fix: log the first wait and any change of the projected/ reason at INFO,
+                                // the repeats (the slot stays STARTED across update_slots rounds) at DBG, so a
+                                // waiting request does not flood the log once per round.
+                                const char * level = (slot.kv_reserve_wait_logged != projected) ? "INFO" : "DBG";
+                                slot.kv_reserve_wait_logged = projected;
+                                if (level[0] == 'I') {
+                                    SRV_INF("[kv-reserve] slot %d task %d waits: n_tokens %d reserve %lld projected %lld > pool %d "
+                                            "(running slots counted, waits so far %lld)\n",
+                                            slot.id, slot.task->id, (int) slot.task->n_tokens(), (long long) reserve_new,
+                                            (long long) projected, n_ctx, (long long) n_kv_budget_waits);
+                                } else {
+                                    SRV_DBG("[kv-reserve] slot %d task %d still waits: projected %lld > pool %d (waits so far %lld)\n",
+                                            slot.id, slot.task->id, (long long) projected, n_ctx, (long long) n_kv_budget_waits);
+                                }
                                 return;
                             }
                         }

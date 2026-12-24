@@ -115,6 +115,18 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // [glimmer-cold-exclusive] true while a task with this id is still queued (pending, deferred, or
+    // declined-while-yielding). cleanup_pending_task() runs on the HTTP thread under mutex_tasks when a
+    // task is cancelled, so this reader must take the same lock; the scheduler uses it to detect that a
+    // cold-large task it is waiting for has been cancelled and to release the waiting state.
+    bool has_task(int id) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        auto has = [id](const server_task & t) { return t.id == id; };
+        return std::any_of(queue_tasks.begin(),          queue_tasks.end(),          has)
+            || std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), has)
+            || std::any_of(queue_tasks_unhandled.begin(),queue_tasks_unhandled.end(),has);
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
