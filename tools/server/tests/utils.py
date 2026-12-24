@@ -167,6 +167,8 @@ class ServerProcess:
     llama_cache: str | None = None
     llama_home: str | None = None  # where the service keeps its files
     service_sock: str | None = None
+    # extra environment variables for the server process (e.g. GLIMMER_IDLE_KEEP)
+    server_env: dict | None = None
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
     # keep the process running after the test, a later start() with the same config uses it again
     # set per test by conftest.py from the reuse_server / fresh_server markers
@@ -190,6 +192,8 @@ class ServerProcess:
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
         }
+        if self.server_env:
+            env.update(self.server_env)
         if self.llama_cache is not None:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
