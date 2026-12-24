@@ -177,8 +177,19 @@ static void * ggml_cuda_host_malloc(size_t size) {
         return nullptr;
     }
 
+    // [HOSTBUF-PROBE] temporary: log pinned host alloc size + duration
+    static const int g_m21 = getenv("GLIMMER_HOSTBUF_PROBE") ? atoi(getenv("GLIMMER_HOSTBUF_PROBE")) : 0;
+    int64_t g_t0 = g_m21 ? ggml_time_us() : 0;
+
+    void * ra = g_m21 ? (void *) __builtin_return_address(0) : nullptr;
+
     void * ptr = nullptr;
     cudaError_t err = cudaMallocHost((void **) &ptr, size);
+
+    if (g_m21) {
+        fprintf(stderr, "[HOSTBUF-PROBE] cudaMallocHost size=%.2f MiB dur=%.1f ms caller=%p\n",
+                size / 1048576.0, (ggml_time_us() - g_t0) / 1000.0, ra);
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -2329,7 +2340,15 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    CUDA_CHECK(cudaFreeHost(buffer->context));
+    // [HOSTBUF-PROBE] temporary: log pinned host free
+    static const int g_m21f = getenv("GLIMMER_HOSTBUF_PROBE") ? atoi(getenv("GLIMMER_HOSTBUF_PROBE")) : 0;
+    if (g_m21f) {
+        int64_t t0 = ggml_time_us();
+        CUDA_CHECK(cudaFreeHost(buffer->context));
+        fprintf(stderr, "[HOSTBUF-PROBE] cudaFreeHost dur=%.1f ms\n", (ggml_time_us() - t0) / 1000.0);
+    } else {
+        CUDA_CHECK(cudaFreeHost(buffer->context));
+    }
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -2776,6 +2795,16 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // [PREFILL-GAP-PROBE] temporary: log large HTOD uploads to locate the per-batch copy
+    if (size > 4 * 1024 * 1024) {
+        static int g_htod_seq = 0;
+        fprintf(stderr, "[PREFILL-GAP-PROBE] HTOD #%d dev=%d size=%.2fMB tensor=%s ne=[%lld,%lld,%lld,%lld] type=%d\n",
+                g_htod_seq++, cuda_ctx->device, size / 1048576.0,
+                tensor->name ? tensor->name : "?",
+                (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
+                (int) tensor->type);
+    }
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
