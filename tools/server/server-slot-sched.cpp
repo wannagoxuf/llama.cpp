@@ -993,6 +993,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     static const bool slot_sticky =
         std::getenv("GLIMMER_SLOT_STICKY") != nullptr &&
         std::atoi(std::getenv("GLIMMER_SLOT_STICKY")) != 0;
+    // [glimmer-idle-keep] when on, idle slots keep their KV residue in the pool, so a sticky hit can reuse
+    // the residue in place (zero copy) instead of archiving it to the host cache and loading it back.
+    static const bool idle_keep =
+        std::getenv("GLIMMER_IDLE_KEEP") != nullptr &&
+        std::atoi(std::getenv("GLIMMER_IDLE_KEEP")) != 0;
     if (slot_sticky && task.id_slot == -1) {
         const server_slot_info * sticky_best = nullptr;
         size_t lcp_best = 0;
@@ -1024,6 +1029,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 return { sticky_best->id, false };
             }
             SLT_INF(*sticky_best, "selected slot by sticky reuse, lcp %zu sim %.3f\n", lcp_best, f_sim_sticky);
+            // [glimmer-idle-keep] zero-copy hit: the residue is already in the pool, so reuse it in place.
+            // update_cache only when the host cache holds a strictly better start for this task (the pool
+            // residue was partly cleared, or the host has a longer prefix); otherwise skip the archive+load
+            // round-trip and let the prefill continue from the residue's longest common prefix.
+            if (idle_keep && prompt_cache != nullptr) {
+                const bool host_better = prompt_cache->has_better(*sticky_best->prompt, task.tokens, lora, sticky_best->n_ctx);
+                if (!host_better) {
+                    SLT_INF(*sticky_best, "zero-copy hit: reusing in-pool residue (lcp %zu), no archive/load\n", lcp_best);
+                    return { sticky_best->id, false };
+                }
+            }
             // update_cache=true: save the slot's current prompt to the cache before the new task loads, so the
             // previous request's prefix stays reusable (a sticky slot otherwise keeps its prompt unsaved and the
             // next same-prefix request recomputes from scratch).

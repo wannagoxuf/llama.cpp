@@ -127,6 +127,20 @@ public:
             || std::any_of(queue_tasks_unhandled.begin(),queue_tasks_unhandled.end(),has);
     }
 
+    // [glimmer-idle-keep] read-only visit of the deferred tasks (and the main queue), for the on-demand
+    // eviction's protection list: a queued task's sticky target slot must not be evicted, or the next
+    // same-prefix request would lose its cached prefix and recompute. The callback runs under the queue
+    // lock, so it must not call back into the queue. Returns the number of tasks visited.
+    template <typename Fn>
+    size_t for_each_queued_task(Fn && fn) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        size_t n = 0;
+        for (const auto & t : queue_tasks)          { fn(t); ++n; }
+        for (const auto & t : queue_tasks_deferred) { fn(t); ++n; }
+        for (const auto & t : queue_tasks_unhandled){ fn(t); ++n; }
+        return n;
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //

@@ -1235,6 +1235,24 @@ public:
     int64_t backfill_wait_logged = -1;              // last projected value logged at INFO for the backfill wait (log throttle)
     int64_t n_backfill_waits = 0;                   // how many tasks were held back by the backfill gate
 
+    // [glimmer-idle-keep] on-demand idle-slot KV retention (default off). With GLIMMER_IDLE_KEEP=1 the
+    // launch path no longer unconditionally archives + clears every idle slot's KV (cache_idle_slots() was a
+    // synchronous D2H of the full state on the launch path, seconds of GPU idle per request). Instead idle
+    // slots keep their KV in the pool, so the next same-prefix request hits the pool residue with zero copy
+    // (no prompt_load), and the pool is only reclaimed on demand: when the admission projection would exceed
+    // the pool, the least-recently-used idle residue is archived to the prompt cache first and then cleared
+    // (never dropped silently, R5). The admission formula counts idle residue in this mode, so the lone exit
+    // and the on-demand eviction are both required to avoid a deadlock.
+    static bool idle_keep_enabled() {
+        const char * v = std::getenv("GLIMMER_IDLE_KEEP");
+        return v && std::atoi(v) != 0;
+    }
+    static int64_t idle_hot_ms() {
+        const char * v = std::getenv("GLIMMER_IDLE_HOT_MS");
+        return (int64_t) std::strtol(v ? v : "300000", nullptr, 10);
+    }
+    int64_t n_kv_evictions = 0; // how many idle slots were evicted (archived + cleared) on demand
+
     // [glimmer-backfill] unified KV admission formula, shared by the M20 dequeue gate and the M18 STARTED
     // gate (fallback). Returns true if admitting `task` keeps the projected pool occupancy within capacity.
     // `reserve_new` is the decode headroom to reserve for this task (computed by the caller: the M18 gate
@@ -1244,7 +1262,8 @@ public:
     // Only running admitted slots count toward the projection (same rule as M18: idle leftovers are not
     // counted, they do not free themselves and counting them would make a lone request wait forever).
     bool kv_admission_ok(const server_task & task, int64_t reserve_new, const server_slot * self_slot,
-                         int64_t * projected_out = nullptr, bool count_non_idle = false) const {
+                         int64_t * projected_out = nullptr, bool count_non_idle = false,
+                         bool count_idle_leftover = false) const {
         if (n_ctx <= 0) {
             if (projected_out) { *projected_out = 0; }
             return true; // no pool configured: never gate
@@ -1263,20 +1282,27 @@ public:
             // admitted-only (M18 STARTED gate, count_non_idle = false): count only slots that already hold
             // budget, so slots launched in the same round are admitted one by one in slot order.
             const bool counted = count_non_idle ? other.is_processing() : (other.is_processing() && other.kv_admitted);
-            if (!counted) {
-                continue;
+            if (counted) {
+                others = true;
+                const int32_t op = other.task ? other.task->params.n_predict : -1;
+                const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve_tokens();
+                const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
+                projected += (int64_t) other.task->n_tokens()
+                           + std::min<int64_t>((int64_t) kv_reserve_tokens(), std::min(org, std::max(ohr, (int64_t) 0)));
+            } else if (count_idle_leftover && !other.is_processing() && other.prompt.n_tokens() > 0) {
+                // [glimmer-idle-keep] an idle slot keeps its residue in the pool (the launch path no longer
+                // clears it), so the residue really occupies cells and must be counted; otherwise the
+                // projection would under-count the pool and admit a task that then fills the pool.
+                projected += (int64_t) other.prompt.n_tokens();
             }
-            others = true;
-            const int32_t op = other.task ? other.task->params.n_predict : -1;
-            const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve_tokens();
-            const int64_t ohr = (int64_t) other.n_ctx - (int64_t) other.prompt.n_tokens();
-            projected += (int64_t) other.task->n_tokens()
-                       + std::min<int64_t>((int64_t) kv_reserve_tokens(), std::min(org, std::max(ohr, (int64_t) 0)));
         }
         if (projected_out) { *projected_out = projected; }
         // lone admission (M18 deadlock guard): with no other counted slot there is no headroom to wait for,
         // so a lone request is always admitted even if it exceeds the pool on its own (it will hit the
-        // pool-full preempt fallback instead of waiting forever against nothing).
+        // pool-full preempt fallback instead of waiting forever against nothing). With idle residue counted,
+        // a lone request against residue is also admitted here; the on-demand eviction (which archives the
+        // residue first) runs before this in the dequeue gate, so by the time we reach the lone check the
+        // residue that could be evicted is already gone.
         return !others || projected <= (int64_t) n_ctx;
     }
 
@@ -2345,6 +2371,114 @@ private:
         }
 
         return res;
+    }
+
+    // [glimmer-idle-keep] on-demand eviction of idle-slot KV residue, called from the dequeue gate when the
+    // admission projection would exceed the pool. Evicts the least-recently-used idle residue (archive to
+    // the prompt cache first, then clear the cells - never dropped silently, R5) until the projection fits
+    // or nothing evictable is left. Protection list (a protected slot is never evicted, even if it is the
+    // oldest): (1) the sticky target slot of any queued task, found by scanning the queue for the best
+    // prefix match per queued task; (2) the best prefix-match slot of the task being admitted (evicting it
+    // would force the very task that needs room to recompute); (3) a hot session, one whose t_last_used is
+    // within GLIMMER_IDLE_HOT_MS (its next round is likely soon, evicting it would cost a recompute soon).
+    // Returns the number of tokens freed by the eviction.
+    int64_t evict_idle_for_admission(const server_task & task, int64_t need_tokens) {
+        if (!idle_keep_enabled() || !prompt_cache || slots.empty()) {
+            return 0;
+        }
+
+        // protection list: slots that must not be evicted
+        std::vector<bool> protected_slot(slots.size(), false);
+        const auto mark_protected = [&](const server_slot & s) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (&slots[i] == &s) { protected_slot[i] = true; return; }
+            }
+        };
+
+        // (1) sticky target slot of every queued task (main + deferred + unhandled)
+        queue_tasks.for_each_queued_task([&](const server_task & qt) {
+            if (qt.tokens.empty()) {
+                return;
+            }
+            size_t lcp_best = 0;
+            const server_slot * best = nullptr;
+            for (const auto & s : slots) {
+                if (s.is_processing() || s.prompt.tokens.empty()) {
+                    continue;
+                }
+                const size_t lcp = s.prompt.tokens.get_common_prefix(qt.tokens);
+                if (lcp > lcp_best) { lcp_best = lcp; best = &s; }
+            }
+            if (best != nullptr) {
+                mark_protected(*best);
+            }
+        });
+
+        // (2) best prefix-match slot of the task being admitted
+        {
+            size_t lcp_best = 0;
+            const server_slot * best = nullptr;
+            for (const auto & s : slots) {
+                if (s.is_processing() || s.prompt.tokens.empty()) {
+                    continue;
+                }
+                const size_t lcp = s.prompt.tokens.get_common_prefix(task.tokens);
+                if (lcp > lcp_best) { lcp_best = lcp; best = &s; }
+            }
+            if (best != nullptr) {
+                mark_protected(*best);
+            }
+        }
+
+        // (3) hot sessions: t_last_used within GLIMMER_IDLE_HOT_MS
+        const int64_t now_us = ggml_time_us();
+        const int64_t hot_us = idle_hot_ms() * 1000;
+
+        // evict LRU-first among the unprotected idle slots with residue, until the projection fits
+        int64_t freed = 0;
+        while (freed < need_tokens) {
+            server_slot * victim = nullptr;
+            int64_t victim_t_last = INT64_MAX;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                auto & s = slots[i];
+                if (protected_slot[i] || s.is_processing() || s.prompt.n_tokens() <= 0) {
+                    continue;
+                }
+                if (s.t_last_used >= now_us - hot_us) {
+                    continue; // hot session: protected
+                }
+                if (s.t_last_used < victim_t_last) {
+                    victim_t_last = s.t_last_used;
+                    victim = &s;
+                }
+            }
+            if (victim == nullptr) {
+                break; // nothing evictable left
+            }
+
+            // archive before purging (R5): save the residue to the prompt cache, then clear the cells
+            const size_t n_tokens = victim->prompt.tokens.size();
+            const size_t state_size = llama_state_seq_get_size_ext(ctx_tgt, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE)
+                                   + (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, victim->id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+            bool archived = false;
+            if (params_base.cache_idle_slots && victim->prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+                archived = true;
+            }
+            if (archived) {
+                SRV_INF("[kv-evict] slot %d archived %zu tokens (%.1f MiB) before purge (LRU, t_last %lld ms ago)\n",
+                        victim->id, n_tokens, state_size / (1024.0 * 1024.0),
+                        (long long) ((now_us - victim->t_last_used) / 1000));
+            } else {
+                SRV_WRN("[kv-evict] slot %d purged %zu tokens without archiving (cache full or disabled: a repeat "
+                        "request will recompute)\n", victim->id, n_tokens);
+            }
+            victim->prompt_clear();
+            freed += (int64_t) n_tokens;
+            n_kv_evictions++;
+        }
+
+        return freed;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -3601,7 +3735,21 @@ private:
                         const int32_t n_predict = task.params.n_predict;
                         const int64_t remain_gen = n_predict > 0 ? (int64_t) n_predict : (int64_t) kv_reserve;
                         const int64_t reserve_new = std::min<int64_t>((int64_t) kv_reserve, std::max<int64_t>(remain_gen, (int64_t) 0));
-                        if (kv_reserve > 0 && !kv_admission_ok(task, reserve_new, nullptr, nullptr, true)) {
+                        // [glimmer-idle-keep] with idle residue kept in the pool, the projection counts it;
+                        // if the task still does not fit, evict the LRU unprotected idle residue (archive
+                        // first, R5) and re-check. The lone exit inside kv_admission_ok admits a request that
+                        // cannot fit even after eviction (nothing to wait for), so no deadlock.
+                        const bool idle_keep = idle_keep_enabled();
+                        int64_t projected = 0;
+                        bool fits = kv_reserve <= 0 || kv_admission_ok(task, reserve_new, nullptr, &projected, true, idle_keep);
+                        if (!fits && idle_keep) {
+                            const int64_t overflow = projected - (int64_t) n_ctx;
+                            if (overflow > 0) {
+                                evict_idle_for_admission(task, overflow);
+                                fits = kv_admission_ok(task, reserve_new, nullptr, &projected, true, idle_keep);
+                            }
+                        }
+                        if (kv_reserve > 0 && !fits) {
                             n_backfill_waits++;
                             const int64_t now_ms = ggml_time_ms();
                             auto it = backfill_first_wait_ms.find(id_task);
@@ -3723,7 +3871,14 @@ private:
                         slot->state = SLOT_STATE_WAIT_OTHER;
                     }
 
-                    cache_idle_slots();
+                    // [glimmer-idle-keep] with idle retention on, do NOT unconditionally archive + clear the
+                    // idle slots here: that cache_idle_slots() was a synchronous D2H of each idle slot's full
+                    // state on the launch path (seconds of GPU idle per request). Idle slots keep their KV in
+                    // the pool for a zero-copy hit on the next same-prefix request; the pool is reclaimed on
+                    // demand by evict_idle_for_admission() when the admission projection exceeds it.
+                    if (!idle_keep_enabled()) {
+                        cache_idle_slots();
+                    }
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
