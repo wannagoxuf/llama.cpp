@@ -1,6 +1,7 @@
 #include "ggml-lprof.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include <dlfcn.h>
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -187,8 +188,17 @@ static void * ggml_cuda_host_malloc(size_t size) {
     cudaError_t err = cudaMallocHost((void **) &ptr, size);
 
     if (g_m21) {
-        fprintf(stderr, "[HOSTBUF-PROBE] cudaMallocHost size=%.2f MiB dur=%.1f ms caller=%p\n",
-                size / 1048576.0, (ggml_time_us() - g_t0) / 1000.0, ra);
+        // resolve caller to a symbol name + offset (no addr2line needed afterwards)
+        Dl_info di;
+        const char * sym = "?";
+        void * base = ra;
+        if (ra && dladdr(ra, &di)) {
+            if (di.dli_sname) sym = di.dli_sname;
+            base = ra ? (void *)((char *) ra - (char *) di.dli_saddr) : nullptr;
+        }
+        fprintf(stderr, "[HOSTBUF-PROBE] cudaMallocHost size=%.2f MiB dur=%.1f ms caller=%s+0x%lx\n",
+                size / 1048576.0, (ggml_time_us() - g_t0) / 1000.0, sym,
+                ra ? (unsigned long)((char *) ra - (char *) base) : 0UL);
     }
     if (err != cudaSuccess) {
         // clear the error
