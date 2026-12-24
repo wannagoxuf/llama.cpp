@@ -3347,6 +3347,9 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        // [PREFILL-GAP] time the synchronous D2H checkpoint save (INFO so prod can observe it)
+        const int64_t ckpt_t0 = ggml_time_us();
+
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -3358,6 +3361,13 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+        // [PREFILL-GAP] INFO: make the synchronous checkpoint save observable in production logs
+        SLT_INF(slot,
+                "context checkpoint saved (%d of %d): pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, save = %.2f ms\n",
+                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024,
+                (ggml_time_us() - ckpt_t0) / 1000.0);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
