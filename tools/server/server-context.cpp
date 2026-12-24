@@ -343,6 +343,12 @@ struct server_slot {
     // log INFO on the first wait and on any change, DBG for the repeats while the slot stays STARTED)
     int64_t kv_reserve_wait_logged = -1;
 
+    // [glimmer-kv-reserve] true once this slot has passed the admission gate for its current task and is
+    // counted toward the pool budget. Only admitted slots are counted by other slots' admission checks, so
+    // slots launched in the same round are admitted one by one in slot order instead of all seeing each other
+    // and all being held back. Cleared on release and when a new task is launched.
+    bool kv_admitted = false;
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -757,6 +763,7 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+            kv_admitted = false; // no longer holds pool budget
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
@@ -2460,6 +2467,9 @@ private:
                 ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
                 : SLOT_STATE_STARTED;
         }
+        // [glimmer-kv-reserve] a new task starts un-admitted; it counts toward the budget only after it
+        // passes the admission gate (see the kv-reserve gate in the batch-preparation loop)
+        slot.kv_admitted = false;
 
         // no prompt, the rows come from the audio stream, which audio controls reach from now on
         if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
@@ -4723,10 +4733,13 @@ private:
                             int64_t projected = (int64_t) slot.task->n_tokens() + reserve_new;
                             bool others = false;
                             for (auto & other : slots) {
-                                if (&other == &slot || !other.is_processing()) {
+                                // count only slots that already hold budget (admitted); a slot launched in
+                                // the same round but not yet through the gate is not counted, so slots are
+                                // admitted one by one in slot order instead of all seeing each other
+                                if (&other == &slot || !(other.is_processing() && other.kv_admitted)) {
                                     continue;
                                 }
-                                // running slot: its full prompt + its own decode reserve
+                                // admitted slot: its full prompt + its own decode reserve
                                 others = true;
                                 const int32_t op = other.task ? other.task->params.n_predict : -1;
                                 const int64_t org = op > 0 ? (int64_t) op : (int64_t) kv_reserve;
@@ -4752,11 +4765,13 @@ private:
                                 }
                                 return;
                             }
+                            // admitted (KVR gate passed): mark this slot as holding budget so later slots
+                            // in the same round count it, reset the wait-log throttle, log the admission
+                            slot.kv_admitted = true;
+                            slot.kv_reserve_wait_logged = -1;
+                            SRV_INF("[kv-reserve] slot %d task %d admitted: projected %lld / pool %d\n",
+                                    slot.id, slot.task->id, (long long) projected, n_ctx);
                         }
-
-                        // admitted: reset the per-slot wait-log throttle so the next wait of this slot
-                        // (which may be a different task reusing the slot) logs its first wait at INFO
-                        slot.kv_reserve_wait_logged = -1;
 
                         slot.stats.update_prompt_start();
 
