@@ -14,6 +14,8 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <thread>
+#include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -1960,6 +1962,68 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // [PREFILL-GAP B0] parallel per-token full-row fill.
+    // The serial path below reuses each sequence's previous mask row (copy + small delta) which
+    // serializes the tokens; that is a pure speed optimization and does not change the result.
+    // Here every token fills its own row from scratch with the exact same per-cell predicate, so the
+    // tokens are independent and can be filled on multiple threads. Output is byte-identical to the
+    // serial path (the per-cell causal / SWA / M-RoPE-2d / alibi predicate is copied verbatim).
+    // Gated by GLIMMER_MASK_PARALLEL (default off) so the serial path stays the reference.
+    static const bool g_mask_parallel = getenv("GLIMMER_MASK_PARALLEL") ? atoi(getenv("GLIMMER_MASK_PARALLEL")) != 0 : false;
+
+    if (g_mask_parallel && n_stream == 1 && n_tps >= 256 && !alibi) {
+        const int n_threads = (int) std::thread::hardware_concurrency();
+        const int32_t * rows = rows_all; // n_stream == 1
+
+        auto fill_token = [&](uint32_t ii) {
+            const uint32_t i = ii;
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
+            const llama_pos p1    = ubatch->pos[iq];
+            const llama_pos p1_x  = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y  = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
+            const uint64_t  idst  = n_kv*i;
+            T * dst = data + idst;
+
+            for (int64_t jj = 0; jj < n_kv; ++jj) {
+                const int32_t c = (int32_t) jj;
+                const int32_t j = rows ? rows[c] : c;
+                if (j < 0 || cells.is_empty(j)) { dst[c] = mask_drop; continue; }
+                if (!cells.seq_has(j, seq_id))  { dst[c] = mask_drop; continue; }
+                const llama_pos p0 = cells.pos_get(j);
+                if (causal) {
+                    if (p0 > p1) { dst[c] = mask_drop; continue; }
+                    if (is_2d && p0 == p1) {
+                        const auto & p0_ext = cells.ext_get(j);
+                        if (p0_ext.is_2d_gt(p1_x, p1_y)) { dst[c] = mask_drop; continue; }
+                    }
+                }
+                if (swa) {
+                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
+                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) { dst[c] = mask_drop; continue; }
+                }
+                dst[c] = mask_keep;
+            }
+        };
+
+        if (n_threads > 1) {
+            std::vector<std::thread> threads;
+            threads.reserve(n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                threads.emplace_back([&, t] {
+                    for (uint32_t ii = t; ii < n_tps; ii += n_threads) {
+                        fill_token(ii);
+                    }
+                });
+            }
+            for (auto & th : threads) th.join();
+        } else {
+            for (uint32_t ii = 0; ii < n_tps; ++ii) fill_token(ii);
+        }
+        return;
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -2262,7 +2326,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
         }
 
-        //const int64_t t_start = ggml_time_us();
+        const int64_t t_start = ggml_time_us();
 
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
@@ -2293,9 +2357,14 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             }
         }
 
-        //const int64_t t_end = ggml_time_us();
+        const int64_t t_end = ggml_time_us();
 
-        //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
+        static const int g_mask_prof = getenv("GLIMMER_MASK_PROF") ? atoi(getenv("GLIMMER_MASK_PROF")) : 0;
+        if (g_mask_prof) {
+            LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms  n_kv=%lld n_tokens=%lld n_stream=%lld type=%s\n",
+                    __func__, (t_end - t_start)/1000.0, (long long) n_kv, (long long) n_tokens, (long long) n_stream,
+                    dst->type == GGML_TYPE_F16 ? "f16" : "f32");
+        }
     }
 }
 
