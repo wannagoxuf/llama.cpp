@@ -2306,7 +2306,7 @@ private:
 
             // [restore-fix] the restore can fail because idle slots still hold the cells it needs.
             // Instead of clearing all idle slots at once (which destroys every session residue),
-            // evict idle slots one at a time (LRU, archive first, protect queued/hot sessions) and
+            // evict idle slots one at a time (LRU, archive first, protect the sticky target slots of queued tasks) and
             // retry the restore after each eviction. This frees cells gradually with minimal collateral
             // damage, and shortens the restore path so waiting clients do not time out and disconnect
             // (the disconnect is what cancels the queued tasks, not this path).
@@ -2404,7 +2404,7 @@ private:
         return res;
     }
 
-    // [restore-fix] evict exactly one idle slot (LRU, archive first, protect queued/hot sessions).
+    // [restore-fix] evict exactly one idle slot (LRU, archive first, protect the sticky target slots of queued tasks).
     // Returns tokens freed (0 if nothing evictable). Used by the restore path to free cells
     // gradually for a pending prompt_load, instead of clearing all idle slots at once.
     int64_t evict_one_idle_for_restore(int32_t id_slot_keep) {
