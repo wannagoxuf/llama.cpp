@@ -2368,6 +2368,69 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     }
 }
 
+// M25 B1: fill the small host inputs of GGML_OP_ATTN_MASK_BUILD (see the layout contract in
+// ggml.h): the device builds the full F16 mask from them, the CPU never touches the mask itself.
+// The table layout mirrors the per-token data the CPU predicate reads (set_input_attn_mask_impl):
+// per token its position, the sequence's min position, and the index of the sequence's occupancy
+// bitset; per cell its position and the bitsets of the sequences that carry it.
+void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(attn_mask.gpu_raw && attn_mask.gpu_raw->buffer);
+    GGML_ASSERT(attn_mask.gpu_seqs && attn_mask.gpu_seqs->buffer);
+    GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.gpu_raw->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.gpu_seqs->buffer));
+    GGML_ASSERT(attn_mask.raw && attn_mask.raw->buffer);
+
+    // the gate at build_attn_inp_attn_mask guarantees a single stream per sequence set:
+    // kv_unified maps every sequence to stream 0, the non-unified path has one unique sequence
+    const auto & cells0 = v_cells[seq_to_stream[ubatch->seq_id[0][0]]];
+
+    const int64_t n_kv     = attn_mask.raw->ne[0];
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    const int64_t t_start = ggml_time_us();
+
+    // [n_kv] cell positions, then [n_tokens] x 4 ints: pos, seq_pos_min, seq_idx, pad
+    int32_t * cells = (int32_t *) attn_mask.gpu_raw->data;
+
+    for (int64_t c = 0; c < n_kv; ++c) {
+        cells[c] = cells0.is_empty((uint32_t) c) ? -1 : cells0.pos_get((uint32_t) c);
+    }
+
+    int32_t * tok = cells + n_kv;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+        tok[i*4 + 0] = ubatch->pos[i];
+        tok[i*4 + 1] = cells0.seq_pos_min(seq_id);
+        tok[i*4 + 2] = ubatch->seq_idx[seq_id];
+        tok[i*4 + 3] = 0;
+    }
+
+    // per unique sequence: the occupancy bitset of its cells (bit c set when cell c carries the sequence)
+    const int64_t n_seqs = ubatch->n_seqs_unq;
+    const int64_t n_words = (n_kv + 31)/32;
+
+    int32_t * seqs = (int32_t *) attn_mask.gpu_seqs->data;
+
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        uint32_t * bits = (uint32_t *) (seqs + s*n_words);
+        std::fill(bits, bits + n_words, 0u);
+
+        const auto & sp = cells0.seq_pos_get(ubatch->seq_id_unq[s]);
+        for (const auto & pc : sp) {
+            bits[pc.second >> 5] |= 1u << (pc.second & 31);
+        }
+    }
+
+    const int64_t t_end = ggml_time_us();
+
+    static const int g_mask_prof = getenv("GLIMMER_MASK_PROF") ? atoi(getenv("GLIMMER_MASK_PROF")) : 0;
+    if (g_mask_prof) {
+        LLAMA_LOG_ERROR("%s: kq mask table time: %0.3f ms  n_kv=%lld n_tokens=%lld n_seqs=%lld\n",
+                __func__, (t_end - t_start)/1000.0, (long long) n_kv, (long long) n_tokens, (long long) n_seqs);
+    }
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -3668,6 +3731,10 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+}
+
+void llama_kv_cache_context::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch) const {
+    kv->set_input_attn_mask_gpu(attn_mask, ubatch);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

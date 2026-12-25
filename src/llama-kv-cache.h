@@ -211,6 +211,10 @@ public:
     bool    use_tree_mask(const llama_ubatch & ubatch) const;
     int32_t get_n_swa() const; // 0: no window
 
+    // the SWA type of this cache (not the model SWA type) and the non-causal mask policy
+    llama_swa_type        get_swa_type()        const { return swa_type; }
+    llama_non_causal_type get_non_causal_type() const { return hparams.non_causal_type; }
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -265,6 +269,7 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask_gpu (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch) const; // M25 B1: small cell-layout inputs of GGML_OP_ATTN_MASK_BUILD
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -464,6 +469,8 @@ public:
     // the mask of a draft tree can be expanded on the device, see ggml_tree_mask()
     bool    use_tree_mask(const llama_ubatch & ubatch) const;
     int32_t get_n_swa() const;
+    llama_swa_type        get_swa_type()        const { return kv->get_swa_type(); }
+    llama_non_causal_type get_non_causal_type() const { return kv->get_non_causal_type(); }
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;
@@ -499,6 +506,7 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask_gpu (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch) const; // M25 B1
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

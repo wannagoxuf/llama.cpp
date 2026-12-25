@@ -16,6 +16,7 @@ int ggml_cuda_smallops_mode();
 int ggml_cuda_try_fuse_smallops(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 
 void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // see ggml_tree_mask
+void ggml_cuda_op_attn_mask_build(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // see ggml_attn_mask_build
 
 #define SMALLOPS_TOP_K 128
 

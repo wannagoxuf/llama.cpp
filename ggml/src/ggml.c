@@ -1139,7 +1139,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1238,6 +1238,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dflash2_conv(x, dyn, base, res)",
     "dflash2_lattice(logits, gate, prev, next, tokens)",
     "tree_mask(a)",
+    "attn_mask_build(a, cell_seq)",
 
     "unary(x)",
 
@@ -1259,7 +1260,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6831,6 +6832,37 @@ struct ggml_tensor * ggml_tree_mask(
 
     result->op     = GGML_OP_TREE_MASK;
     result->src[0] = a;
+
+    return result;
+}
+
+// ggml_attn_mask_build
+
+struct ggml_tensor * ggml_attn_mask_build(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * cell_seq,
+        int64_t               n_kv,
+        int64_t               n_tokens,
+        int64_t               n_seqs_unq,
+        int32_t               n_swa,
+        int32_t               swa_type,
+        int32_t               flags) {
+    GGML_ASSERT(a->type == GGML_TYPE_I32 && ggml_is_vector(a) && ggml_is_contiguous(a));
+    GGML_ASSERT(cell_seq->type == GGML_TYPE_I32 && ggml_is_vector(cell_seq) && ggml_is_contiguous(cell_seq));
+    GGML_ASSERT(n_kv > 0 && n_tokens > 0 && n_seqs_unq > 0);
+    GGML_ASSERT(a->ne[0] == n_kv + 4*n_tokens);
+    GGML_ASSERT(cell_seq->ne[0] == n_seqs_unq * ((n_kv + 31)/32));
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tokens, 1, 1);
+
+    ggml_set_op_params_i32(result, 0, n_swa);
+    ggml_set_op_params_i32(result, 1, swa_type);
+    ggml_set_op_params_i32(result, 2, flags);
+
+    result->op     = GGML_OP_ATTN_MASK_BUILD;
+    result->src[0] = a;
+    result->src[1] = cell_seq;
 
     return result;
 }

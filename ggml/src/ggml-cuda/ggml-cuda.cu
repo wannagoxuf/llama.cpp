@@ -2759,6 +2759,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TREE_MASK:
             ggml_cuda_op_tree_mask(ctx, dst);
             break;
+        case GGML_OP_ATTN_MASK_BUILD:
+            ggml_cuda_op_attn_mask_build(ctx, dst);
+            break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
@@ -4628,6 +4631,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_DFLASH2_CONV:
         case GGML_OP_TREE_MASK:
+        case GGML_OP_ATTN_MASK_BUILD:
             return true;
         case GGML_OP_DFLASH2_LATTICE:
             return ggml_cuda_op_dflash2_lattice_supported(op);

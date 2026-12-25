@@ -475,6 +475,62 @@ void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     CUDA_CHECK(cudaGetLastError());
 }
 
+// M25 B1: expand the KQ mask of a prefill batch on the device from the small cell-layout table
+// (see ggml_attn_mask_build in ggml.c). The predicate is a verbatim port of the per-cell check in
+// set_input_attn_mask_impl (llama-kv-cache.cpp): empty cell / foreign sequence / causal / SWA.
+// The gate at the llama-graph call site restricts the op to the forms the kernel implements:
+//   n_stream == 1, !alibi, !is_2d (M-RoPE 2D), swa_type STANDARD (the window fast path),
+//   non_causal_type != SWA_FULL, !block_uniform.
+static __global__ void smallops_attn_mask_build(
+        const int * __restrict__ pos,         // [n_kv] cell position (-1: empty), then 4 ints per token
+        const unsigned int * __restrict__ cell_seq, // [n_seqs*ceil(n_kv/32)] occupancy bitsets, 32 bits per word
+        half * __restrict__ out,
+        const int64_t ld,
+        const int n_kv,
+        const int n_tokens,
+        const int n_seqs,
+        const int n_swa,
+        const int swa_type,                   // 0 NONE, 1 STANDARD, 2 CHUNKED, 3 SYMMETRIC
+        const int causal) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int i = blockIdx.y;
+    if (c >= n_kv || i >= n_tokens) {
+        return;
+    }
+
+    const int4 * tok = (const int4 *) (pos + n_kv);
+    const int4 t = tok[i]; // pos, seq_pos_min, seq_idx, pad
+
+    half result = 0.0f;
+
+    if (pos[c] < 0 || !(cell_seq[t.z*((n_kv + 31)/32) + (c >> 5)] & (1u << (c & 31)))) {
+        result = -INFINITY;
+    } else if (causal && pos[c] > t.x) {
+        result = -INFINITY;
+    } else if (swa_type == 1 && t.x - pos[c] >= n_swa) {
+        // LLAMA_SWA_TYPE_STANDARD (the only window type the gate allows)
+        result = -INFINITY;
+    }
+
+    out[(int64_t) i*ld + c] = result;
+}
+
+void ggml_cuda_op_attn_mask_build(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int n_kv     = dst->ne[0];
+    const int n_tokens = dst->ne[1];
+    // n_seqs is not stored in the op: recover it from the cell_seq table length
+    const int n_seqs   = (int) (dst->src[1]->ne[0] / ((n_kv + 31)/32));
+
+    smallops_attn_mask_build<<<dim3((n_kv + 255)/256, n_tokens), 256, 0, ctx.stream()>>>(
+        (const int *) dst->src[0]->data,
+        (const unsigned int *) dst->src[1]->data,
+        (half *) dst->data,
+        dst->nb[1]/sizeof(half), n_kv, n_tokens, n_seqs,
+        ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1),
+        (ggml_get_op_params_i32(dst, 2) & 1) ? 1 : 0);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 int ggml_cuda_try_fuse_smallops(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
     const int mode = ggml_cuda_smallops_mode();
     switch (cgraph->nodes[i]->op) {
