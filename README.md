@@ -101,3 +101,35 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+## 本地 TP2 / Glimmer 生产引擎改动记录（2026-12，wannagoxuf）
+
+> fork 维护者添加。GPU 0/1 生产引擎（Muse-Glimmer-1.5-30B，llama-server @12347）的源码改动都在下列 `tp2-*` 分支，全部基于本仓库 `master`（上游基线）+ 一个本地基线提交 `d8425154`（glimmer-turbo 生产树 2026-12-21 快照）。主线 = **`tp2-m25-merge`**（生产血统，189 提交，与生产二进制构建同源）。
+
+### 主线 `tp2-m25-merge`（生产在用）
+
+TP2 张量并行（Glimmer-30B 双卡 4090）的全部改动，按里程碑：
+
+- **TP2 基座（M2-M3）**：`supports_embd_row` 对齐上游（decode 21→190 tok/s，9 倍）；output.weight MIRRORED 全词表；Q4_U×meta backend 分片修复；NCCL one-shot all-reduce（GGML_CUDA_ALLREDUCE=oneshot）+ 压缩类型参数化；NCCL wire=f32 静默走 BF16 修复。
+- **调度（TP2-sched M17-M22）**：冷大独占调度 + KV book-keeping reserve（M17）；idle-slot KV 先存档再驱逐（M18）；预算门只计 admitted 槽（M18 fix）；backfill 出队时 KV 准入门 + 防饿死（M20/M20 fix）；按需 idle-slot KV 保留（M21，GLIMMER_IDLE_KEEP）；投机初始化后预留计算缓冲——**首请求省 3.5s**（M22-prewarm）。
+- **no-recompute 等待制（12-24/25 主人令）**：消灭一切全量重算路径——prompt cache restore 失败改为**等待重试**而非照常 launch 全量重算（几百秒级）；restore-evict 逐槽驱逐 + 排队任务 sticky 槽保护；死锁/自愈/日志洪水三处 review 修复。
+- **prefill/mask**：B0 并行 per-token attn mask 填充（GLIMMER_MASK_PARALLEL，默认关）；B1 KQ mask 设备端生成（GGML_OP_ATTN_MASK_BUILD，默认关）+ seq_to_stream cells 正确性修复；context checkpoint INFO 日志；HOSTBUF probe（dladdr 归因 pinned 分配）。
+- **其它**：多模态前缀复用（GLIMMER_MM_CACHE_REUSE）+ 强制同槽（GLIMMER_SLOT_STICKY）；树模式自动 solo（GLIMMER_TREE_AUTO_SOLO）；归约精度按张量大小分级（GGML_CUDA_AR_F32_MAX_NE）；草稿器零拷贝读 target 特征；oneshot NCCL 粘性错误崩溃修复。
+
+### 工作链分支（主线的前身，留档）
+
+| 分支 | 内容 |
+|------|------|
+| `tp2` | TP2 张量并行基础（Q/K/V/O+FFN 头切两卡 + all-reduce，1M 上下文） |
+| `tp2-sched` | server 调度链（M17-M22 + no-recompute，merge 前形态） |
+| `tp2-prefill` | prefill/mask 探针与并行填充 |
+| `tp2-restore-fix` | restore-evict 恢复路径修复 + 独立功能测试 |
+| `tp2-m25-mask-gpu` | M25 B1 GPU mask 生成（后并入主线） |
+| `tp2-draft` / `tp2-host` / `tp2-ar` | 草稿器零拷贝 / NCCL 粘性崩溃修复 / one-shot all-reduce |
+
+### 收益（生产实测）
+
+- **decode 21→190 tok/s**（`supports_embd_row` 对齐，9 倍）；两卡 TP2 上线，**1M 上下文**。
+- **首请求省 3.5s**（M22 预热，4916MiB attn 掩码预留图提前分配）。
+- **消灭全量重算**：prompt cache restore 失败不再触发几百秒级全量重算，改等待重试（秒级）。
+- **批量 decode 8 路并发 82 tok/s**（单卡原型）；Q4_K 原生 GGUF 引擎与 llama.cpp 逐 token 一致。
+- NCCL one-shot + 压缩：decode +5% / prefill +19%（M2 实测）。
