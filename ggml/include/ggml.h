@@ -426,6 +426,7 @@ extern "C" {
         GGML_OP_DFLASH2_CONV,
         GGML_OP_DFLASH2_LATTICE,
         GGML_OP_TREE_MASK,
+        GGML_OP_ATTN_MASK_BUILD,
 
         GGML_OP_UNARY,
 
@@ -2602,6 +2603,26 @@ extern "C" {
             struct ggml_tensor  * a,
             int64_t               n_tokens,
             int32_t               n_swa);
+
+    // KQ mask of a prefill batch, expanded on the device from a small cell-layout table
+    // (the M25 B1 path: the CPU no longer fills and uploads the full F16 mask).
+    //   a [n_kv + 4*n_tokens] I32: the position of every cell (-1: empty), then per token
+    //     [pos, seq_pos_min, seq_idx, pad] where seq_idx indexes the occupancy bitset of
+    //     the token's sequence in cell_seq
+    //   cell_seq [n_seqs_unq * ((n_kv + 31)/32)] I32: one occupancy bitset per unique sequence
+    //     (bit c set when cell c carries the sequence)
+    //   result [n_kv, n_tokens, 1, 1] F16: 0 where the token sees the cell, -INF elsewhere
+    // op_params: 0 = n_swa, 1 = swa_type, 2 = flags (bit 0: causal, bit 1: non_causal SWA_FULL)
+    GGML_API struct ggml_tensor * ggml_attn_mask_build(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * cell_seq,
+            int64_t               n_kv,
+            int64_t               n_tokens,
+            int64_t               n_seqs_unq,
+            int32_t               n_swa,
+            int32_t               swa_type,
+            int32_t               flags);
 
     // DSA lightning indexer
     //

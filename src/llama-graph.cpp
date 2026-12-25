@@ -29,6 +29,14 @@
 #include <string>
 #include <unordered_set>
 
+// M25 B1: expand the KQ mask on the device (GGML_OP_ATTN_MASK_BUILD) instead of filling it on the
+// CPU and uploading it. Default off; the gate at build_attn_inp_attn_mask restricts the op to the
+// forms the CUDA kernel implements (single stream, no alibi, no M-RoPE 2D, STANDARD SWA window).
+static bool llm_graph_use_gpu_mask(void) {
+    static const bool enabled = getenv("GLIMMER_MASK_GPU") ? atoi(getenv("GLIMMER_MASK_GPU")) != 0 : false;
+    return enabled;
+}
+
 // dedup helpers
 
 static ggml_tensor * build_attn_inp_kq_mask(
@@ -91,6 +99,14 @@ static bool can_reuse_attn_mask(
         return false;
     }
 
+    // M25 B1: the device-built mask carries its own small host inputs; they must have the same shape
+    if (attn_mask.gpu_raw) {
+        return attn_mask.raw->ne[0] == mctx->get_n_kv() &&
+            attn_mask.raw->ne[1] == n_tokens &&
+            attn_mask.gpu_raw->ne[0] == (int64_t) mctx->get_n_kv() + 4*n_tokens &&
+            attn_mask.gpu_seqs->ne[0] == (int64_t) ubatch.n_seqs_unq * (((int64_t) mctx->get_n_kv() + 31)/32);
+    }
+
     if (!use_rows) {
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
@@ -128,6 +144,38 @@ static llm_attn_mask build_attn_inp_attn_mask(
             return attn_mask;
         }
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+
+        // M25 B1: build the mask on the device from a small cell-layout table when every input the
+        // kernel needs is available. The gate must stay in sync with smallops_attn_mask_build:
+        //   - n_stream == 1 (single stream; multi-stream batches keep the host path)
+        //   - no alibi, no M-RoPE 2D (the kernel does not implement the 2D causal tie-break)
+        //   - the SWA window of a STANDARD cache (the window fast path of the CPU fill)
+        //   - no block_uniform (dspark draft blocks share the row of the first token)
+        //   - no rows (fused_kv_rows slices keep the host path)
+        if (llm_graph_use_gpu_mask() && (cparams.kv_unified || ubatch.n_seqs_unq == 1) &&
+                !ubatch.tree_parent && !ubatch.is_pos_2d() &&
+                !ubatch.attn_scope && cparams.causal_attn && mctx->get_non_causal_type() != LLAMA_NON_CAUSAL_TYPE_SWA_FULL &&
+                (mctx->get_swa_type() == LLAMA_SWA_TYPE_NONE || mctx->get_swa_type() == LLAMA_SWA_TYPE_STANDARD)) {
+            const int64_t n_kv     = attn_mask.n_kv;
+            const int64_t n_tokens = ubatch.n_tokens;
+            const int64_t n_seqs   = ubatch.n_seqs_unq;
+            const int32_t n_swa    = mctx->get_n_swa();
+
+            attn_mask.gpu_raw  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv + 4*n_tokens);
+            ggml_set_input(attn_mask.gpu_raw);
+            ggml_set_name(attn_mask.gpu_raw, "attn_inp_mask_cells");
+
+            attn_mask.gpu_seqs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs * ((n_kv + 31)/32));
+            ggml_set_input(attn_mask.gpu_seqs);
+            ggml_set_name(attn_mask.gpu_seqs, "attn_inp_mask_seqs");
+
+            attn_mask.raw = ggml_attn_mask_build(ctx, attn_mask.gpu_raw, attn_mask.gpu_seqs,
+                    n_kv, n_tokens, n_seqs, n_swa, (int32_t) mctx->get_swa_type(),
+                    /*flags =*/ cparams.causal_attn ? 1 : 0);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask_gpu");
+
+            return attn_mask;
+        }
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -783,7 +831,12 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
-        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+        // M25 B1: device-built mask -> fill the small cell-layout inputs instead of the full mask
+        if (self_attn_mask.gpu_raw && self_attn_mask.gpu_raw->buffer) {
+            mctx->set_input_attn_mask_gpu(self_attn_mask, ubatch);
+        } else {
+            mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+        }
     }
 }
 
@@ -918,7 +971,12 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    if (self_attn_mask.gpu_raw && self_attn_mask.gpu_raw->buffer) {
+        // M25 B1: device-built mask -> fill the small cell-layout inputs instead of the full mask
+        mctx->get_base()->set_input_attn_mask_gpu(self_attn_mask, ubatch);
+    } else {
+        mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -928,7 +986,11 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    if (self_attn_mask_swa.gpu_raw && self_attn_mask_swa.gpu_raw->buffer) {
+        mctx->get_swa()->set_input_attn_mask_gpu(self_attn_mask_swa, ubatch);
+    } else {
+        mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {

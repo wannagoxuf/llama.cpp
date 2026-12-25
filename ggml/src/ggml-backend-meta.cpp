@@ -1211,6 +1211,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_TOP_K_MASK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
+            // M25 B1: the device-built KQ mask is the same on every device (the mask is a function of
+            // the cell layout and the batch, not of the device's K/V head slice) -> MIRRORED, each
+            // device expands its own copy from the (copied) small host inputs.
+            case GGML_OP_ATTN_MASK_BUILD: {
+                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            } break;
             case GGML_OP_UNARY: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
