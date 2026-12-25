@@ -4048,6 +4048,13 @@ private:
                                 break;
                             }
                         }
+                    } else if (prompt_cache && !slot->prompt.tokens.empty()) {
+                        // [no-recompute] zero-copy reuse: this task continues from the slot's current
+                        // residue (another session's state), which is about to be overwritten by this
+                        // task's prompt. Archive it first, so that session's next round restores from
+                        // the cache instead of recomputing the whole prompt from scratch. A failed save
+                        // never blocks the launch: the residue stays in the pool either way.
+                        slot->prompt_save(*prompt_cache);
                     }
 
                     const auto donor = find_donor(*slot, task);
