@@ -2378,8 +2378,11 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
     GGML_ASSERT(attn_mask.gpu_seqs && attn_mask.gpu_seqs->buffer);
     GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.gpu_raw->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.gpu_seqs->buffer));
-    GGML_ASSERT(n_stream == 1);
     GGML_ASSERT(attn_mask.raw && attn_mask.raw->buffer);
+
+    // the gate at build_attn_inp_attn_mask guarantees a single stream per sequence set:
+    // kv_unified maps every sequence to stream 0, the non-unified path has one unique sequence
+    const auto & cells0 = v_cells[seq_to_stream[ubatch->seq_id[0][0]]];
 
     const int64_t n_kv     = attn_mask.raw->ne[0];
     const int64_t n_tokens = ubatch->n_tokens;
@@ -2390,7 +2393,7 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
     int32_t * cells = (int32_t *) attn_mask.gpu_raw->data;
 
     for (int64_t c = 0; c < n_kv; ++c) {
-        cells[c] = v_cells[0].is_empty((uint32_t) c) ? -1 : v_cells[0].pos_get((uint32_t) c);
+        cells[c] = cells0.is_empty((uint32_t) c) ? -1 : cells0.pos_get((uint32_t) c);
     }
 
     int32_t * tok = cells + n_kv;
@@ -2398,8 +2401,8 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         tok[i*4 + 0] = ubatch->pos[i];
-        tok[i*4 + 1] = v_cells[0].seq_pos_min(seq_id);
-        tok[i*4 + 2] = ubatch->seq_idx ? ubatch->seq_idx[seq_id] : 0;
+        tok[i*4 + 1] = cells0.seq_pos_min(seq_id);
+        tok[i*4 + 2] = ubatch->seq_idx[seq_id];
         tok[i*4 + 3] = 0;
     }
 
@@ -2413,7 +2416,7 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
         uint32_t * bits = (uint32_t *) (seqs + s*n_words);
         std::fill(bits, bits + n_words, 0u);
 
-        const auto & sp = v_cells[0].seq_pos_get(ubatch->seq_id_unq[s]);
+        const auto & sp = cells0.seq_pos_get(ubatch->seq_id_unq[s]);
         for (const auto & pc : sp) {
             bits[pc.second >> 5] |= 1u << (pc.second & 31);
         }
