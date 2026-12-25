@@ -5350,6 +5350,15 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
 }
 
+// [M22-prewarm] reserve the compute buffers (incl. the pinned host mask buffers) now,
+// instead of lazily on the first request: speculative decoding flips cparams.embeddings_*
+// after the ctor's first sched_reserve(), which forces a full re-reserve (free + re-malloc
+// of the ~5 GiB pinned mask buffer) at the first decode() entry. Calling this after the
+// speculative setup moves that cost into the load phase, off the first-request path.
+void llama_sched_reserve(llama_context * ctx) {
+    ctx->sched_reserve();
+}
+
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
 }

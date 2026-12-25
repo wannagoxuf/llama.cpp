@@ -1824,6 +1824,24 @@ private:
             }
         }
 
+        // [M22-prewarm] speculative decoding flips the target's embeddings flags, which
+        // forces a full re-reserve of the compute buffers on the first decode() entry
+        // (free + re-malloc of the ~5 GiB pinned host attention-mask buffer: ~3.3-4.7 s
+        // of pure allocation inside the first request). Reserve now instead, while the
+        // server is still loading. GLIMMER_M22_PREWARM=1 enables it (default off).
+        if (spec) {
+            static const bool m22_prewarm = [] {
+                const char * v = std::getenv("GLIMMER_M22_PREWARM");
+                return v && std::atoi(v) != 0;
+            }();
+            if (m22_prewarm) {
+                const int64_t t_prewarm_us = ggml_time_us();
+                llama_sched_reserve(ctx_tgt);
+                SRV_INF("%s: M22 prewarm: compute buffers reserved, took %.2f ms\n",
+                        __func__, (ggml_time_us() - t_prewarm_us) / 1000.0);
+            }
+        }
+
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }

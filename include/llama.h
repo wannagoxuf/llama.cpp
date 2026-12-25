@@ -1142,6 +1142,12 @@ extern "C" {
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);
 
+    // [M22-prewarm] Reserve the compute buffers now (idempotent; no-op when the graph
+    // topology has not changed since the last reserve). Call after the speculative
+    // setup flips the embeddings flags, so the resulting re-reserve (free + re-malloc
+    // of the large pinned host mask buffer) happens here instead of on the first request.
+    LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
